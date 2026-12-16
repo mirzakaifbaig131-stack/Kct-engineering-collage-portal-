@@ -7,6 +7,7 @@ import {
   isFirebaseActive
 } from '../lib/firebase.ts';
 import { LocalDataService } from '../services/localStorageData.ts';
+import { setAdminApiToken } from '../lib/adminSessionToken.ts';
 import { formatUsn, verifyStudentUsnCredentials } from '../utils/attendance.ts';
 import type { AdminUser, Student, StudentSession } from '../types/index.ts';
 
@@ -153,6 +154,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     // Clear any legacy passwordless dev-admin localStorage session
     LocalDataService.setDevAdminSession(null);
+    setAdminApiToken(null);
 
     // Hydrate any verified student session
     restoreStudentSession();
@@ -173,6 +175,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setStudentSession(null);
     setStudentUser(null);
 
+    setAdminApiToken(token);
     setAdminToken(token);
     setCurrentUser({
       uid: admin.uid,
@@ -209,7 +212,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.token || !data?.admin) {
-        const msg = data?.error || 'Unable to set administrator password.';
+        const msg =
+          data?.error ||
+          (res.status >= 500
+            ? 'Server error while configuring administrator password. Please try again.'
+            : 'Unable to set administrator password.');
         setAuthError(msg);
         await refreshAdminAuthStatus();
         return { success: false, error: msg };
@@ -243,7 +250,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.token || !data?.admin) {
-        const msg = data?.error || 'Incorrect administrator password.';
+        const msg =
+          data?.error ||
+          (res.status >= 500
+            ? 'Server error while verifying administrator password. Please check server configuration.'
+            : 'Incorrect administrator password.');
         setAuthError(msg);
         if (res.status === 409) {
           await refreshAdminAuthStatus();
@@ -270,7 +281,26 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     let roster = LocalDataService.getStudents();
 
     const existsLocally = roster.some((s) => formatUsn(s.usn) === formattedUsn);
-    if (!existsLocally && isFirebaseActive && db) {
+    if (!existsLocally) {
+      try {
+        const verifyRes = await fetch('/api/student/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ usn: formattedUsn, pin: verificationPin })
+        });
+        if (verifyRes.ok) {
+          const data = (await verifyRes.json()) as { student?: Student };
+          if (data?.student) {
+            roster = [data.student, ...roster.filter((s) => s.id !== data.student!.id)];
+            LocalDataService.saveStudents(roster);
+          }
+        }
+      } catch {
+        // Fallback to Firestore/local roster below
+      }
+    }
+
+    if (!roster.some((s) => formatUsn(s.usn) === formattedUsn) && isFirebaseActive && db && auth?.currentUser) {
       try {
         const snap = await Promise.race([
           getDocs(query(collection(db, 'students'), where('usn', '==', formattedUsn))),
@@ -302,6 +332,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         headers: { Authorization: `Bearer ${adminToken}` }
       }).catch(() => {});
     }
+    setAdminApiToken(null);
     setAdminToken(null);
     setCurrentUser(null);
     setAdminProfile(null);
@@ -353,6 +384,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (auth && isFirebaseActive && auth.currentUser) {
         await fbSignOut(auth).catch(() => {});
       }
+      setAdminApiToken(null);
       setAdminToken(null);
       setCurrentUser(null);
       setAdminProfile(null);

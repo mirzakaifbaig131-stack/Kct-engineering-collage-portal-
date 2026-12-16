@@ -127,6 +127,8 @@ export const Attendance: React.FC<AttendanceProps> = ({ defaultTab = 'today' }) 
     try {
       const updated = await AttendanceSyncService.hydrateFromFirestore();
       setSessions(updated);
+      setSubjects(LocalDataService.getSubjects());
+      setTimeSlots(LocalDataService.getTimeSlots());
     } finally {
       setIsRefreshingBoard(false);
     }
@@ -136,17 +138,23 @@ export const Attendance: React.FC<AttendanceProps> = ({ defaultTab = 'today' }) 
   const [students, setStudents] = useState<Student[]>(() => LocalDataService.getStudents());
   const [subjects, setSubjects] = useState<Subject[]>(() => LocalDataService.getSubjects());
   const [sessions, setSessions] = useState<AttendanceSession[]>(() => LocalDataService.getAttendanceSessions());
-  const [timeSlots] = useState<string[]>(() => LocalDataService.getTimeSlots());
+  const [timeSlots, setTimeSlots] = useState<string[]>(() => LocalDataService.getTimeSlots());
 
-  // Keep attendance roster & sessions fresh across tabs, Firestore hydration, and offline auto-sync
+  // Keep attendance roster & sessions fresh across tabs, server hydration, and offline auto-sync
   useEffect(() => {
     setStudents(LocalDataService.getStudents());
     setSubjects(LocalDataService.getSubjects());
     setSessions(LocalDataService.getAttendanceSessions());
+    setTimeSlots(LocalDataService.getTimeSlots());
   }, [activeTab]);
 
   useEffect(() => {
     AttendanceSyncService.startAutoSync();
+    void AttendanceSyncService.hydrateFromFirestore().then((updated) => {
+      setSessions(updated);
+      setSubjects(LocalDataService.getSubjects());
+      setTimeSlots(LocalDataService.getTimeSlots());
+    });
     const unsubscribe = AttendanceSyncService.subscribe((snap) => {
       setSessions(snap.sessions);
     });

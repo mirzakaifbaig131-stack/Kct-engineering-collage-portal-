@@ -1811,17 +1811,6 @@ export const AdminDashboard: React.FC = () => {
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={handleRestoreDefaultRealPhotos}
-                  disabled={isProcessing}
-                  title="Restore verified authentic collegiate photographs for initial campus showcase"
-                  className="px-3.5 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors border border-slate-300"
-                >
-                  <RotateCcw className="w-3.5 h-3.5 text-slate-500" />
-                  <span>Restore Curated Photos</span>
-                </button>
-
-                <button
-                  type="button"
                   onClick={() => handleOpenGalleryModal()}
                   className="px-4 py-2.5 bg-[#0B192C] text-white hover:bg-slate-800 rounded-xl text-xs font-semibold flex items-center gap-2 shadow-sm transition-all"
                 >

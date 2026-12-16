@@ -90,6 +90,18 @@ function safeSet<T>(key: string, value: T): void {
   }
 }
 
+export const RETIRED_DEFAULT_GALLERY_IDS: string[] = [
+  'gal-1797428201377-wjtm',
+  'gal-1797429028560-ztwu',
+  'gal-1797429024088-4dpg',
+  'gal-1797429029299-l1o5',
+  'gal-library',
+  'gal-lab-cse',
+  'gal-seminar-hall',
+  'gal-lab-mech',
+  'gal-sports-ground'
+];
+
 export const LocalDataService = {
   getSiteSettings(): SiteSetting {
     return safeGet<SiteSetting>(STORAGE_KEYS.SITE_SETTINGS, INITIAL_SITE_SETTINGS);
@@ -154,16 +166,14 @@ export const LocalDataService = {
   },
 
   getGallery(): GalleryItem[] {
-    const deletedSet = new Set(this.getDeletedGalleryIds());
+    const deletedSet = new Set([...RETIRED_DEFAULT_GALLERY_IDS, ...this.getDeletedGalleryIds()]);
     const stored = safeGet<GalleryItem[]>(STORAGE_KEYS.GALLERY, INITIAL_GALLERY);
     const filtered = stored.filter((item) => !deletedSet.has(item.id));
-    // If any items are from the initial set or missing imageUrl, populate them with authentic real photos
+    // Populate missing imageUrls or upgrade legacy inline base64 seeds with permanent static asset paths
     const hydrated = filtered.map((item) => {
-      if (!item.imageUrl || item.imageUrl.trim() === '') {
-        const seed = INITIAL_GALLERY.find((s) => s.id === item.id);
-        if (seed && seed.imageUrl) {
-          return { ...item, imageUrl: seed.imageUrl };
-        }
+      const seed = INITIAL_GALLERY.find((s) => s.id === item.id);
+      if (seed && (!item.imageUrl || item.imageUrl.trim() === '' || item.imageUrl.startsWith('data:image'))) {
+        return { ...item, imageUrl: seed.imageUrl };
       }
       return item;
     });

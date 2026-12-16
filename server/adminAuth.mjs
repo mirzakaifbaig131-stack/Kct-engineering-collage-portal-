@@ -120,6 +120,13 @@ export class AdminAuthManager {
         .digest('hex');
     }
 
+    if (this.claimedHash !== null) {
+      return crypto
+        .createHmac('sha256', 'kct-admin-claimed-signing-key-v1')
+        .update(`${this.claimedHash.salt}:${this.claimedHash.hashHex}`)
+        .digest('hex');
+    }
+
     return this.ephemeralSecret;
   }
 

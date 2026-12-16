@@ -7,7 +7,8 @@ import {
   query,
   where
 } from 'firebase/firestore';
-import { db, isFirebaseActive, OperationType, handleFirestoreError } from '../lib/firebase.ts';
+import { auth, db, isFirebaseActive, OperationType, handleFirestoreError } from '../lib/firebase.ts';
+import { getAdminApiToken } from '../lib/adminSessionToken.ts';
 import type { VtuResultRecord } from '../types/index.ts';
 import { calculateVtuSgpa, evaluateVtuSubject } from '../utils/vtu.ts';
 import { formatUsn } from '../utils/attendance.ts';
@@ -143,6 +144,26 @@ function writeLocal(records: VtuResultRecord[]): void {
   }
 }
 
+async function fetchServerVtuOverlay(): Promise<{ items: VtuResultRecord[]; deletedIds: string[] } | null> {
+  if (typeof window === 'undefined') return null;
+  try {
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    const token = getAdminApiToken();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    const res = await fetch('/api/vtu-results', { method: 'GET', headers });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { items?: VtuResultRecord[]; deletedIds?: string[] };
+    return {
+      items: Array.isArray(data.items) ? data.items : [],
+      deletedIds: Array.isArray(data.deletedIds) ? data.deletedIds : []
+    };
+  } catch {
+    return null;
+  }
+}
+
 export const VtuResultsService = {
   getLocalResults(): VtuResultRecord[] {
     return readLocal();
@@ -150,77 +171,112 @@ export const VtuResultsService = {
 
   async fetchAllResults(): Promise<VtuResultRecord[]> {
     const local = readLocal();
-    if (!isFirebaseActive || !db) return local;
+    const serverOverlay = await fetchServerVtuOverlay();
+    let remoteFirestore: VtuResultRecord[] = [];
 
-    try {
-      const snap = await Promise.race([
-        getDocs(collection(db, 'vtuResults')),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Firestore fetch timeout')), 3500))
-      ]);
-      const remote = snap.docs.map((d) => ({ ...(d.data() as VtuResultRecord), id: d.id }));
-      if (remote.length === 0) return local;
-
-      const mergedMap = new Map<string, VtuResultRecord>();
-      local.forEach((r) => mergedMap.set(r.id, r));
-      remote.forEach((r) => mergedMap.set(r.id, r));
-      const merged = Array.from(mergedMap.values()).sort((a, b) => b.semester - a.semester || b.updatedAt.localeCompare(a.updatedAt));
-      writeLocal(merged);
-      return merged;
-    } catch (err) {
-      console.warn('VTU results fetched from local cache:', err);
-      return local;
+    if (isFirebaseActive && db) {
+      try {
+        const snap = await Promise.race([
+          getDocs(collection(db, 'vtuResults')),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Firestore fetch timeout')), 3500))
+        ]);
+        remoteFirestore = snap.docs.map((d) => ({ ...(d.data() as VtuResultRecord), id: d.id }));
+      } catch (err) {
+        console.warn('VTU results fetched from local/server cache:', err);
+      }
     }
+
+    const deletedSet = new Set(serverOverlay?.deletedIds || []);
+    const mergedMap = new Map<string, VtuResultRecord>();
+    local.forEach((r) => {
+      if (!deletedSet.has(r.id)) mergedMap.set(r.id, r);
+    });
+    remoteFirestore.forEach((r) => {
+      if (!deletedSet.has(r.id)) mergedMap.set(r.id, r);
+    });
+    (serverOverlay?.items || []).forEach((r) => {
+      if (!deletedSet.has(r.id)) mergedMap.set(r.id, r);
+    });
+
+    const merged = Array.from(mergedMap.values()).sort(
+      (a, b) => b.semester - a.semester || (b.updatedAt || '').localeCompare(a.updatedAt || '')
+    );
+    writeLocal(merged);
+    return merged;
   },
 
   async fetchResultsByUsn(usn: string): Promise<VtuResultRecord[]> {
     const cleanUsn = formatUsn(usn);
-    const localMatches = readLocal().filter((r) => formatUsn(r.usn) === cleanUsn && r.status === 'published');
+    const serverOverlay = await fetchServerVtuOverlay();
+    const deletedSet = new Set(serverOverlay?.deletedIds || []);
+    const localMatches = readLocal().filter(
+      (r) => !deletedSet.has(r.id) && formatUsn(r.usn) === cleanUsn && r.status === 'published'
+    );
 
-    if (!isFirebaseActive || !db) {
-      return localMatches.sort((a, b) => b.semester - a.semester);
-    }
-
-    try {
-      const q = query(
-        collection(db, 'vtuResults'),
-        where('usn', '==', cleanUsn),
-        where('status', '==', 'published')
-      );
-      const snap = await Promise.race([
-        getDocs(q),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Firestore query timeout')), 3500))
-      ]);
-      const remote = snap.docs.map((d) => ({ ...(d.data() as VtuResultRecord), id: d.id }));
-      if (remote.length === 0) {
-        return localMatches.sort((a, b) => b.semester - a.semester);
+    const map = new Map<string, VtuResultRecord>();
+    localMatches.forEach((r) => map.set(r.id, r));
+    (serverOverlay?.items || []).forEach((r) => {
+      if (!deletedSet.has(r.id) && formatUsn(r.usn) === cleanUsn && r.status === 'published') {
+        map.set(r.id, r);
       }
+    });
 
-      const map = new Map<string, VtuResultRecord>();
-      localMatches.forEach((r) => map.set(r.id, r));
-      remote.forEach((r) => map.set(r.id, r));
-      return Array.from(map.values()).sort((a, b) => b.semester - a.semester);
-    } catch (err) {
-      console.warn('Falling back to cached VTU results for USN:', err);
-      return localMatches.sort((a, b) => b.semester - a.semester);
+    if (isFirebaseActive && db) {
+      try {
+        const q = query(
+          collection(db, 'vtuResults'),
+          where('usn', '==', cleanUsn),
+          where('status', '==', 'published')
+        );
+        const snap = await Promise.race([
+          getDocs(q),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Firestore query timeout')), 3500))
+        ]);
+        snap.docs.forEach((d) => {
+          const rec = { ...(d.data() as VtuResultRecord), id: d.id };
+          if (!deletedSet.has(rec.id)) {
+            map.set(rec.id, rec);
+          }
+        });
+      } catch (err) {
+        console.warn('Falling back to cached/server VTU results for USN:', err);
+      }
     }
+
+    return Array.from(map.values()).sort((a, b) => b.semester - a.semester);
   },
 
   async saveResult(record: VtuResultRecord): Promise<VtuResultRecord> {
     const existing = readLocal();
     const idx = existing.findIndex((r) => r.id === record.id);
-    const updated = idx >= 0
-      ? existing.map((r) => (r.id === record.id ? record : r))
-      : [record, ...existing];
+    const updated =
+      idx >= 0 ? existing.map((r) => (r.id === record.id ? record : r)) : [record, ...existing];
     writeLocal(updated);
 
-    if (isFirebaseActive && db) {
+    const token = getAdminApiToken();
+    if (token) {
+      const res = await fetch('/api/admin/vtu-results', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({ record })
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData?.error || 'Failed to save VTU result to server.');
+      }
+    }
+
+    if (isFirebaseActive && db && auth?.currentUser) {
       try {
         await Promise.race([
           setDoc(doc(db, 'vtuResults', record.id), record),
           new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Firestore write timeout')), 3500))
         ]);
       } catch (err) {
-        console.warn('Saved VTU result locally (Firestore sync requires signed-in Firebase admin):', err);
+        console.warn('Saved VTU result (Firestore sync skipped):', err);
       }
     }
 
@@ -234,7 +290,23 @@ export const VtuResultsService = {
     records.forEach((r) => map.set(r.id, r));
     writeLocal(Array.from(map.values()));
 
-    if (isFirebaseActive && db) {
+    const token = getAdminApiToken();
+    if (token) {
+      const res = await fetch('/api/admin/vtu-results/bulk', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({ records })
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData?.error || 'Failed to publish bulk VTU results to server.');
+      }
+    }
+
+    if (isFirebaseActive && db && auth?.currentUser) {
       for (const rec of records) {
         try {
           await setDoc(doc(db, 'vtuResults', rec.id), rec);
@@ -251,14 +323,26 @@ export const VtuResultsService = {
     const existing = readLocal().filter((r) => r.id !== id);
     writeLocal(existing);
 
-    if (isFirebaseActive && db) {
+    const token = getAdminApiToken();
+    if (token) {
+      const res = await fetch(`/api/admin/vtu-results/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData?.error || 'Failed to remove VTU result on server.');
+      }
+    }
+
+    if (isFirebaseActive && db && auth?.currentUser) {
       try {
         await deleteDoc(doc(db, 'vtuResults', id));
       } catch (err) {
         try {
           handleFirestoreError(err, OperationType.DELETE, `vtuResults/${id}`);
         } catch {
-          // Non-blocking fallback when in dev admin mode without Firebase token
+          // Non-blocking fallback
         }
       }
     }

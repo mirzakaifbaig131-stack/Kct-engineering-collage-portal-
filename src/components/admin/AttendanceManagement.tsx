@@ -72,6 +72,7 @@ import { SmartAttendanceService } from '../../services/smartAttendanceService.ts
 import { AttendanceSyncBar, SyncStatusBadge } from '../attendance/AttendanceSyncBar.tsx';
 import { buildShortageWhatsappText } from '../../utils/teacherPreferences.ts';
 import { getLocalDateKey } from '../../utils/todayAttendance.ts';
+import { getAdminApiToken } from '../../lib/adminSessionToken.ts';
 
 interface AttendanceManagementProps {
   currentUserEmail?: string | null;
@@ -110,20 +111,87 @@ export const AttendanceManagement: React.FC<AttendanceManagementProps> = ({
   const [sessions, setSessions] = useState<AttendanceSession[]>(() => LocalDataService.getAttendanceSessions());
   const [timeSlots, setTimeSlots] = useState<string[]>(() => LocalDataService.getTimeSlots());
 
-  // Save to LocalDataService whenever data states change
+  const syncStudentsToServer = (nextStudents: Student[]) => {
+    const token = getAdminApiToken();
+    if (!token || typeof fetch === 'undefined' || navigator.onLine === false) return;
+    void fetch('/api/admin/students', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`
+      },
+      body: JSON.stringify({ students: nextStudents })
+    }).catch(() => {});
+  };
+
+  const syncSubjectsToServer = (nextSubjects: Subject[]) => {
+    const token = getAdminApiToken();
+    if (!token || typeof fetch === 'undefined' || navigator.onLine === false) return;
+    void fetch('/api/admin/subjects', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`
+      },
+      body: JSON.stringify({ subjects: nextSubjects })
+    }).catch(() => {});
+  };
+
+  const syncTimeSlotsToServer = (nextSlots: string[]) => {
+    const token = getAdminApiToken();
+    if (!token || typeof fetch === 'undefined' || navigator.onLine === false) return;
+    void fetch('/api/admin/time-slots', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`
+      },
+      body: JSON.stringify({ timeSlots: nextSlots })
+    }).catch(() => {});
+  };
+
+  // Save to LocalDataService and server whenever data states change
   const updateStudents = (newStudents: Student[]) => {
     setStudents(newStudents);
     LocalDataService.saveStudents(newStudents);
+    syncStudentsToServer(newStudents);
   };
 
   const updateSubjects = (newSubjects: Subject[]) => {
     setSubjects(newSubjects);
     LocalDataService.saveSubjects(newSubjects);
+    syncSubjectsToServer(newSubjects);
   };
 
-  // Keep sessions synchronized with offline queue, IndexedDB, and Firebase auto-sync
+  // Keep sessions synchronized with offline queue, IndexedDB, and server/Firebase auto-sync
   useEffect(() => {
     AttendanceSyncService.startAutoSync();
+    void AttendanceSyncService.hydrateFromFirestore();
+
+    const token = getAdminApiToken();
+    if (typeof fetch !== 'undefined' && navigator.onLine !== false) {
+      void fetch('/api/cms/bootstrap', {
+        headers: token ? { Accept: 'application/json', Authorization: `Bearer ${token}` } : { Accept: 'application/json' }
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((boot) => {
+          if (!boot) return;
+          if (Array.isArray(boot.students)) {
+            LocalDataService.saveStudents(boot.students);
+            setStudents(boot.students);
+          }
+          if (Array.isArray(boot.subjects)) {
+            LocalDataService.saveSubjects(boot.subjects);
+            setSubjects(boot.subjects);
+          }
+          if (Array.isArray(boot.timeSlots)) {
+            LocalDataService.saveTimeSlots(boot.timeSlots);
+            setTimeSlots(boot.timeSlots);
+          }
+        })
+        .catch(() => {});
+    }
+
     return AttendanceSyncService.subscribe((snap) => {
       setSessions(snap.sessions);
     });
@@ -137,6 +205,7 @@ export const AttendanceManagement: React.FC<AttendanceManagementProps> = ({
   const updateTimeSlots = (newSlots: string[]) => {
     setTimeSlots(newSlots);
     LocalDataService.saveTimeSlots(newSlots);
+    syncTimeSlotsToServer(newSlots);
   };
 
   // In-app Delete Confirmation Modal State (replaces window.confirm)
@@ -784,6 +853,11 @@ export const AttendanceManagement: React.FC<AttendanceManagementProps> = ({
           return hasChange ? { ...sess, entries: newEntries } : sess;
         });
         updateSessions(updatedSessions);
+        updatedSessions.forEach((sess, idx) => {
+          if (sess !== sessions[idx]) {
+            void AttendanceSyncService.saveSessionOfflineFirst(sess);
+          }
+        });
       }
 
       triggerSuccess(`Student ${studentForm.name} record updated.`);
@@ -986,7 +1060,8 @@ export const AttendanceManagement: React.FC<AttendanceManagementProps> = ({
 
     if (type === 'session') {
       const updated = sessions.filter((s) => s.id !== id);
-      updateSessions(updated);
+      setSessions(updated);
+      void AttendanceSyncService.deleteSession(id);
       if (viewingSession?.id === id) {
         setViewingSession(null);
       }
@@ -1012,9 +1087,13 @@ export const AttendanceManagement: React.FC<AttendanceManagementProps> = ({
     } else if (type === 'restoreSafety') {
       const res = LocalDataService.restoreFromPreOperationBackup();
       if (res.success) {
-        setStudents(LocalDataService.getStudents());
-        setSubjects(LocalDataService.getSubjects());
+        const restoredStudents = LocalDataService.getStudents();
+        const restoredSubjects = LocalDataService.getSubjects();
+        setStudents(restoredStudents);
+        setSubjects(restoredSubjects);
         setSessions(LocalDataService.getAttendanceSessions());
+        syncStudentsToServer(restoredStudents);
+        syncSubjectsToServer(restoredSubjects);
         triggerSuccess('Successfully reverted to the pre-operation recovery snapshot.');
       } else {
         triggerError(res.message);
@@ -1035,9 +1114,13 @@ export const AttendanceManagement: React.FC<AttendanceManagementProps> = ({
         // ignore
       }
       LocalDataService.resetAttendanceToDefaults();
-      setStudents(LocalDataService.getStudents());
-      setSubjects(LocalDataService.getSubjects());
+      const resetStudents = LocalDataService.getStudents();
+      const resetSubjects = LocalDataService.getSubjects();
+      setStudents(resetStudents);
+      setSubjects(resetSubjects);
       setSessions(LocalDataService.getAttendanceSessions());
+      syncStudentsToServer(resetStudents);
+      syncSubjectsToServer(resetSubjects);
       triggerSuccess('Attendance data reset to verified sample records.');
     }
 
@@ -1111,6 +1194,11 @@ export const AttendanceManagement: React.FC<AttendanceManagementProps> = ({
     );
     if (updatedSessions.some((s, i) => s.slotOrHour !== sessions[i].slotOrHour)) {
       updateSessions(updatedSessions);
+      updatedSessions.forEach((sess, idx) => {
+        if (sess.slotOrHour !== sessions[idx].slotOrHour) {
+          void AttendanceSyncService.saveSessionOfflineFirst(sess);
+        }
+      });
     }
 
     setEditingTimeSlot(null);

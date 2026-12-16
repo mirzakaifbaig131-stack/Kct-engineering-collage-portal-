@@ -22,7 +22,7 @@ import {
   INITIAL_LIBRARY_BOOKS,
   seedInitialDataIfEmpty
 } from '../services/seedData.ts';
-import { LocalDataService } from '../services/localStorageData.ts';
+import { LocalDataService, RETIRED_DEFAULT_GALLERY_IDS } from '../services/localStorageData.ts';
 import { useAuth } from './AuthContext.tsx';
 import type { 
   Notice, 
@@ -114,6 +114,22 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const [error, setError] = useState<string | null>(null);
   const [isLocalStorageMode, setIsLocalStorageMode] = useState<boolean>(!isFirebaseActive);
 
+  interface ServerBootstrapPayload {
+    siteSettingsPatch?: Partial<SiteSetting> | null;
+    departments?: { overrides?: Record<string, Partial<DepartmentInfo>> };
+    gallery?: { initialized?: boolean; items?: GalleryItem[]; deletedIds?: string[] };
+    notices?: { items?: Notice[]; deletedIds?: string[] };
+    news?: { items?: NewsArticle[]; deletedIds?: string[] };
+    events?: { items?: EventItem[]; deletedIds?: string[] };
+    importantLinks?: { items?: ImportantLink[]; deletedIds?: string[] };
+    libraryBooks?: { items?: LibraryBook[]; deletedIds?: string[] };
+    downloadCounts?: Record<string, number>;
+    inquiries?: { items?: ContactInquiry[]; deletedIds?: string[] };
+    students?: unknown[] | null;
+    subjects?: unknown[] | null;
+    timeSlots?: string[] | null;
+  }
+
   const fetchServerCmsState = useCallback(async () => {
     let serverGallery: {
       initialized: boolean;
@@ -121,41 +137,61 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
       deletedIds: string[];
     } | null = null;
     let serverDeptOverrides: Record<string, Partial<DepartmentInfo>> = {};
+    let serverBootstrap: ServerBootstrapPayload | null = null;
+    let serverAvailable = false;
 
     try {
       const headers: Record<string, string> = { Accept: 'application/json' };
       if (adminToken) {
         headers.Authorization = `Bearer ${adminToken}`;
       }
-      const [galRes, deptRes] = await Promise.all([
-        fetch('/api/gallery', { method: 'GET', headers }),
-        fetch('/api/departments', { method: 'GET', headers: { Accept: 'application/json' } })
-      ]);
-      if (galRes.ok) {
-        const data = (await galRes.json()) as {
-          initialized?: boolean;
-          items?: GalleryItem[];
-          deletedIds?: string[];
-        };
-        serverGallery = {
-          initialized: Boolean(data.initialized),
-          items: Array.isArray(data.items) ? data.items : [],
-          deletedIds: Array.isArray(data.deletedIds) ? data.deletedIds : []
-        };
-      }
-      if (deptRes.ok) {
-        const data = (await deptRes.json()) as {
-          overrides?: Record<string, Partial<DepartmentInfo>>;
-        };
-        if (data && data.overrides && typeof data.overrides === 'object') {
-          serverDeptOverrides = data.overrides;
+      const bootRes = await fetch('/api/cms/bootstrap', { method: 'GET', headers });
+      if (bootRes.ok && (bootRes.headers.get('content-type') || '').includes('application/json')) {
+        const boot = (await bootRes.json()) as ServerBootstrapPayload;
+        serverBootstrap = boot;
+        serverAvailable = true;
+        if (boot.gallery) {
+          serverGallery = {
+            initialized: Boolean(boot.gallery.initialized),
+            items: Array.isArray(boot.gallery.items) ? boot.gallery.items : [],
+            deletedIds: Array.isArray(boot.gallery.deletedIds) ? boot.gallery.deletedIds : []
+          };
+        }
+        if (boot.departments?.overrides && typeof boot.departments.overrides === 'object') {
+          serverDeptOverrides = boot.departments.overrides;
+        }
+      } else {
+        const [galRes, deptRes] = await Promise.all([
+          fetch('/api/gallery', { method: 'GET', headers }),
+          fetch('/api/departments', { method: 'GET', headers: { Accept: 'application/json' } })
+        ]);
+        if (galRes.ok) {
+          serverAvailable = true;
+          const data = (await galRes.json()) as {
+            initialized?: boolean;
+            items?: GalleryItem[];
+            deletedIds?: string[];
+          };
+          serverGallery = {
+            initialized: Boolean(data.initialized),
+            items: Array.isArray(data.items) ? data.items : [],
+            deletedIds: Array.isArray(data.deletedIds) ? data.deletedIds : []
+          };
+        }
+        if (deptRes.ok) {
+          const data = (await deptRes.json()) as {
+            overrides?: Record<string, Partial<DepartmentInfo>>;
+          };
+          if (data && data.overrides && typeof data.overrides === 'object') {
+            serverDeptOverrides = data.overrides;
+          }
         }
       }
     } catch {
       // Offline fallback: rely on local storage cache
     }
 
-    return { serverGallery, serverDeptOverrides };
+    return { serverGallery, serverDeptOverrides, serverBootstrap, serverAvailable };
   }, [adminToken]);
 
   const applyDepartmentOverrides = (
@@ -169,38 +205,143 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
     });
   };
 
+  const mergeServerOverlay = <T extends { id: string }>(
+    baseItems: T[],
+    overlay?: { items?: T[]; deletedIds?: string[] },
+    sortFn?: (a: T, b: T) => number
+  ): T[] => {
+    if (!overlay) return sortFn ? [...baseItems].sort(sortFn) : baseItems;
+    const deletedSet = new Set(Array.isArray(overlay.deletedIds) ? overlay.deletedIds : []);
+    const map = new Map<string, T>();
+    baseItems.forEach((item) => {
+      if (!deletedSet.has(item.id)) map.set(item.id, item);
+    });
+    (Array.isArray(overlay.items) ? overlay.items : []).forEach((item) => {
+      if (item && item.id && !deletedSet.has(item.id)) map.set(item.id, item);
+    });
+    const list = Array.from(map.values());
+    return sortFn ? list.sort(sortFn) : list;
+  };
+
+  const applyServerBootstrapCollections = useCallback(
+    (
+      boot: ServerBootstrapPayload | null,
+      bases?: {
+        settings?: SiteSetting;
+        notices?: Notice[];
+        news?: NewsArticle[];
+        events?: EventItem[];
+        links?: ImportantLink[];
+        books?: LibraryBook[];
+        inquiries?: ContactInquiry[];
+      }
+    ) => {
+      const baseSettings = bases?.settings ?? LocalDataService.getSiteSettings();
+      const mergedSettings = boot?.siteSettingsPatch
+        ? ({ ...baseSettings, ...boot.siteSettingsPatch } as SiteSetting)
+        : baseSettings;
+      setSiteSettings(mergedSettings);
+      LocalDataService.saveSiteSettings(mergedSettings);
+
+      const mergedNotices = mergeServerOverlay(
+        bases?.notices ?? LocalDataService.getNotices(),
+        boot?.notices,
+        (a, b) => {
+          if (a.isPinned && !b.isPinned) return -1;
+          if (!a.isPinned && b.isPinned) return 1;
+          return (b.publishDate || '').localeCompare(a.publishDate || '');
+        }
+      );
+      setNotices(mergedNotices);
+      LocalDataService.saveNotices(mergedNotices);
+
+      const mergedNews = mergeServerOverlay(
+        bases?.news ?? LocalDataService.getNews(),
+        boot?.news,
+        (a, b) => (b.publishDate || '').localeCompare(a.publishDate || '')
+      );
+      setNews(mergedNews);
+      LocalDataService.saveNews(mergedNews);
+
+      const mergedEvents = mergeServerOverlay(
+        bases?.events ?? LocalDataService.getEvents(),
+        boot?.events,
+        (a, b) => (a.eventDate || '').localeCompare(b.eventDate || '')
+      );
+      setEvents(mergedEvents);
+      LocalDataService.saveEvents(mergedEvents);
+
+      const mergedLinks = mergeServerOverlay(
+        bases?.links ?? LocalDataService.getImportantLinks(),
+        boot?.importantLinks,
+        (a, b) => (a.order ?? 0) - (b.order ?? 0)
+      );
+      setImportantLinks(mergedLinks);
+      LocalDataService.saveImportantLinks(mergedLinks);
+
+      const rawBooks = mergeServerOverlay(
+        bases?.books ?? LocalDataService.getLibraryBooks(),
+        boot?.libraryBooks,
+        (a, b) => (b.createdAt || '').localeCompare(a.createdAt || '')
+      );
+      const counts = boot?.downloadCounts || {};
+      const mergedBooks = rawBooks.map((book) =>
+        typeof counts[book.id] === 'number' && counts[book.id] > (book.downloadCount || 0)
+          ? { ...book, downloadCount: counts[book.id] }
+          : book
+      );
+      setLibraryBooks(mergedBooks);
+      LocalDataService.saveLibraryBooks(mergedBooks);
+
+      const mergedInquiries = mergeServerOverlay(
+        bases?.inquiries ?? LocalDataService.getInquiries(),
+        boot?.inquiries,
+        (a, b) => (b.createdAt || '').localeCompare(a.createdAt || '')
+      );
+      setInquiries(mergedInquiries);
+      LocalDataService.saveInquiries(mergedInquiries);
+
+      if (Array.isArray(boot?.students) && boot.students.length > 0) {
+        LocalDataService.saveStudents(boot.students as any);
+      }
+      if (Array.isArray(boot?.subjects) && boot.subjects.length > 0) {
+        LocalDataService.saveSubjects(boot.subjects as any);
+      }
+      if (Array.isArray(boot?.timeSlots) && boot.timeSlots.length > 0) {
+        LocalDataService.saveTimeSlots(boot.timeSlots);
+      }
+    },
+    []
+  );
+
   // Load from Server CMS Store, LocalStorage, and Remote Firestore
   const fetchData = useCallback(async () => {
     setIsLoading(true);
     setError(null);
 
-    const { serverGallery, serverDeptOverrides } = await fetchServerCmsState();
+    const { serverGallery, serverDeptOverrides, serverBootstrap, serverAvailable } = await fetchServerCmsState();
     const mergedDeletedIds = Array.from(
-      new Set([...(serverGallery?.deletedIds || []), ...LocalDataService.getDeletedGalleryIds()])
+      new Set([
+        ...RETIRED_DEFAULT_GALLERY_IDS,
+        ...(serverGallery?.deletedIds || []),
+        ...LocalDataService.getDeletedGalleryIds()
+      ])
     );
-    if (mergedDeletedIds.length > 0) {
-      LocalDataService.saveDeletedGalleryIds(mergedDeletedIds);
-    }
+    LocalDataService.saveDeletedGalleryIds(mergedDeletedIds);
     const deletedGallerySet = new Set(mergedDeletedIds);
 
     // If Firebase is not active or db is not initialized, use server CMS + LocalDataService
     if (!isFirebaseActive || !db) {
-      setIsLocalStorageMode(true);
-      setSiteSettings(LocalDataService.getSiteSettings());
+      setIsLocalStorageMode(!serverAvailable);
+      applyServerBootstrapCollections(serverBootstrap);
       const mergedDepts = applyDepartmentOverrides(LocalDataService.getDepartments(), serverDeptOverrides);
       setDepartments(mergedDepts);
       LocalDataService.saveDepartments(mergedDepts);
-      setNotices(LocalDataService.getNotices());
-      setNews(LocalDataService.getNews());
-      setEvents(LocalDataService.getEvents());
-      setImportantLinks(LocalDataService.getImportantLinks());
       const resolvedGallery = serverGallery?.initialized
         ? serverGallery.items.filter((g) => !deletedGallerySet.has(g.id))
         : LocalDataService.getGallery().filter((g) => !deletedGallerySet.has(g.id));
       setGallery(resolvedGallery);
       LocalDataService.saveGallery(resolvedGallery);
-      setInquiries(LocalDataService.getInquiries());
-      setLibraryBooks(LocalDataService.getLibraryBooks());
       setIsLoading(false);
       return;
     }
@@ -215,19 +356,22 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
         ]);
       };
 
-      const noticesQuery = isAdmin
+      // Only run unfiltered admin Firestore queries when a real Firebase Auth session is active
+      const canQueryAdminFirestore = Boolean(isAdmin && auth?.currentUser);
+
+      const noticesQuery = canQueryAdminFirestore
         ? collection(db, 'notices')
         : query(collection(db, 'notices'), where('status', '==', 'published'));
 
-      const newsQuery = isAdmin
+      const newsQuery = canQueryAdminFirestore
         ? collection(db, 'news')
         : query(collection(db, 'news'), where('status', '==', 'published'));
 
-      const eventsQuery = isAdmin
+      const eventsQuery = canQueryAdminFirestore
         ? collection(db, 'events')
         : query(collection(db, 'events'), where('status', '==', 'published'));
 
-      const galleryQuery = isAdmin
+      const galleryQuery = canQueryAdminFirestore
         ? collection(db, 'gallery')
         : query(collection(db, 'gallery'), where('status', '==', 'published'));
 
@@ -254,11 +398,8 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
       );
 
       // 1. Site settings
-      if (settingsSnap && !settingsSnap.empty) {
-        const loaded = settingsSnap.docs[0].data() as SiteSetting;
-        setSiteSettings(loaded);
-        LocalDataService.saveSiteSettings(loaded);
-      }
+      const fbSettings =
+        settingsSnap && !settingsSnap.empty ? (settingsSnap.docs[0].data() as SiteSetting) : undefined;
 
       // 2. Departments (apply server admin overrides so updated/deleted department photos persist publicly)
       const baseDepts =
@@ -269,43 +410,25 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
       setDepartments(mergedDepts);
       LocalDataService.saveDepartments(mergedDepts);
 
-      // 3. Notices
-      if (noticesSnap && !noticesSnap.empty) {
-        const loaded = noticesSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as Notice);
-        loaded.sort((a, b) => {
-          if (a.isPinned && !b.isPinned) return -1;
-          if (!a.isPinned && b.isPinned) return 1;
-          return b.publishDate.localeCompare(a.publishDate);
-        });
-        setNotices(loaded);
-        LocalDataService.saveNotices(loaded);
-      }
+      // 3-6. Notices, News, Events, Links
+      const fbNotices =
+        noticesSnap && !noticesSnap.empty
+          ? noticesSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as Notice)
+          : undefined;
+      const fbNews =
+        newsSnap && !newsSnap.empty
+          ? newsSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as NewsArticle)
+          : undefined;
+      const fbEvents =
+        eventsSnap && !eventsSnap.empty
+          ? eventsSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as EventItem)
+          : undefined;
+      const fbLinks =
+        linksSnap && !linksSnap.empty
+          ? linksSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as ImportantLink)
+          : undefined;
 
-      // 4. News
-      if (newsSnap && !newsSnap.empty) {
-        const loaded = newsSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as NewsArticle);
-        loaded.sort((a, b) => b.publishDate.localeCompare(a.publishDate));
-        setNews(loaded);
-        LocalDataService.saveNews(loaded);
-      }
-
-      // 5. Events
-      if (eventsSnap && !eventsSnap.empty) {
-        const loaded = eventsSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as EventItem);
-        loaded.sort((a, b) => a.eventDate.localeCompare(b.eventDate));
-        setEvents(loaded);
-        LocalDataService.saveEvents(loaded);
-      }
-
-      // 6. Important links
-      if (linksSnap && !linksSnap.empty) {
-        const loaded = linksSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as ImportantLink);
-        loaded.sort((a, b) => a.order - b.order);
-        setImportantLinks(loaded);
-        LocalDataService.saveImportantLinks(loaded);
-      }
-
-      // 7. Gallery: server CMS store is authoritative once admin adds/edits/deletes;
+      // 7. Gallery: server CMS store is authoritative once initialized (defaults to saved 9 photos);
       // always filter out deletedIds so stale Firestore records never resurrect deleted photos.
       if (serverGallery?.initialized) {
         const resolved = serverGallery.items.filter((g) => !deletedGallerySet.has(g.id));
@@ -315,23 +438,21 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
         const loaded = gallerySnap.docs
           .map((d) => ({ id: d.id, ...d.data() }) as GalleryItem)
           .filter((g) => !deletedGallerySet.has(g.id));
-        setGallery(loaded);
-        LocalDataService.saveGallery(loaded);
+        setGallery(loaded.length > 0 ? loaded : LocalDataService.getGallery());
+        LocalDataService.saveGallery(loaded.length > 0 ? loaded : LocalDataService.getGallery());
       } else {
         const localFiltered = LocalDataService.getGallery().filter((g) => !deletedGallerySet.has(g.id));
         setGallery(localFiltered);
         LocalDataService.saveGallery(localFiltered);
       }
 
-      // 8. If admin, fetch inquiries
-      if (isAdmin) {
+      // 8. If Firebase-authenticated admin, fetch Firestore inquiries too
+      let fbInquiries: ContactInquiry[] | undefined;
+      if (canQueryAdminFirestore) {
         try {
           const inqSnap = await getDocs(collection(db, 'inquiries'));
           if (!inqSnap.empty) {
-            const loaded = inqSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as ContactInquiry);
-            loaded.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-            setInquiries(loaded);
-            LocalDataService.saveInquiries(loaded);
+            fbInquiries = inqSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as ContactInquiry);
           }
         } catch {
           // Ignore non-fatal inquiry read error
@@ -339,59 +460,56 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
       }
 
       // 9. Fetch online digital library books
+      let fbBooks: LibraryBook[] | undefined;
       try {
         const booksSnap = await getDocs(collection(db, 'libraryBooks'));
         if (!booksSnap.empty) {
-          const loaded = booksSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as LibraryBook);
-          loaded.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-          setLibraryBooks(loaded);
-          LocalDataService.saveLibraryBooks(loaded);
-        } else {
-          setLibraryBooks(LocalDataService.getLibraryBooks());
+          fbBooks = booksSnap.docs.map((d) => ({ id: d.id, ...d.data() }) as LibraryBook);
         }
-      } catch (bookErr) {
-        setLibraryBooks(LocalDataService.getLibraryBooks());
+      } catch {
+        // Fallback to local/server cache
       }
+
+      applyServerBootstrapCollections(serverBootstrap, {
+        settings: fbSettings,
+        notices: fbNotices,
+        news: fbNews,
+        events: fbEvents,
+        links: fbLinks,
+        books: fbBooks,
+        inquiries: fbInquiries
+      });
 
       setIsLocalStorageMode(false);
     } catch (err: any) {
-      console.info('Firestore operating with resilient local storage fallback:', err?.message || err);
-      setIsLocalStorageMode(true);
-      // Fallback seamlessly to server CMS store + cached local storage
-      setSiteSettings(LocalDataService.getSiteSettings());
+      console.info('Firestore operating with resilient server/local storage fallback:', err?.message || err);
+      setIsLocalStorageMode(!serverAvailable);
+      applyServerBootstrapCollections(serverBootstrap);
       const mergedDepts = applyDepartmentOverrides(LocalDataService.getDepartments(), serverDeptOverrides);
       setDepartments(mergedDepts);
       LocalDataService.saveDepartments(mergedDepts);
-      setNotices(LocalDataService.getNotices());
-      setNews(LocalDataService.getNews());
-      setEvents(LocalDataService.getEvents());
-      setImportantLinks(LocalDataService.getImportantLinks());
       const resolvedGallery = serverGallery?.initialized
         ? serverGallery.items.filter((g) => !deletedGallerySet.has(g.id))
         : LocalDataService.getGallery().filter((g) => !deletedGallerySet.has(g.id));
       setGallery(resolvedGallery);
       LocalDataService.saveGallery(resolvedGallery);
-      setInquiries(LocalDataService.getInquiries());
-      setLibraryBooks(LocalDataService.getLibraryBooks());
     } finally {
       setIsLoading(false);
     }
-  }, [isAdmin, fetchServerCmsState]);
+  }, [isAdmin, fetchServerCmsState, applyServerBootstrapCollections]);
 
   useEffect(() => {
     fetchData();
   }, [fetchData]);
 
-  // Live real-time sync so public pages immediately reflect admin photo additions, edits, and deletions
+  // Live real-time sync so public pages immediately reflect admin updates
   const syncServerMediaOnly = useCallback(async () => {
-    const { serverGallery, serverDeptOverrides } = await fetchServerCmsState();
+    const { serverGallery, serverDeptOverrides, serverBootstrap } = await fetchServerCmsState();
     if (serverGallery) {
       const mergedDeletedIds = Array.from(
-        new Set([...serverGallery.deletedIds, ...LocalDataService.getDeletedGalleryIds()])
+        new Set([...RETIRED_DEFAULT_GALLERY_IDS, ...serverGallery.deletedIds, ...LocalDataService.getDeletedGalleryIds()])
       );
-      if (mergedDeletedIds.length > 0) {
-        LocalDataService.saveDeletedGalleryIds(mergedDeletedIds);
-      }
+      LocalDataService.saveDeletedGalleryIds(mergedDeletedIds);
       const deletedSet = new Set(mergedDeletedIds);
       if (serverGallery.initialized) {
         const resolved = serverGallery.items.filter((g) => !deletedSet.has(g.id));
@@ -412,7 +530,10 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
         return merged;
       });
     }
-  }, [fetchServerCmsState]);
+    if (serverBootstrap) {
+      applyServerBootstrapCollections(serverBootstrap);
+    }
+  }, [fetchServerCmsState, applyServerBootstrapCollections]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -424,7 +545,17 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
         eventSource.onmessage = (event) => {
           try {
             const payload = JSON.parse(event.data) as { resource?: string };
-            if (payload.resource === 'gallery' || payload.resource === 'departments') {
+            if (
+              payload.resource === 'gallery' ||
+              payload.resource === 'departments' ||
+              payload.resource === 'settings' ||
+              payload.resource === 'notices' ||
+              payload.resource === 'news' ||
+              payload.resource === 'events' ||
+              payload.resource === 'links' ||
+              payload.resource === 'library' ||
+              payload.resource === 'inquiries'
+            ) {
               void syncServerMediaOnly();
             }
           } catch {
@@ -440,7 +571,12 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
       if (
         e.key === 'kct_dev_gallery' ||
         e.key === 'kct_dev_deleted_gallery_ids' ||
-        e.key === 'kct_dev_departments'
+        e.key === 'kct_dev_departments' ||
+        e.key === 'kct_dev_notices' ||
+        e.key === 'kct_dev_news' ||
+        e.key === 'kct_dev_events' ||
+        e.key === 'kct_dev_importantLinks' ||
+        e.key === 'kct_dev_library_books'
       ) {
         void syncServerMediaOnly();
       }
@@ -492,11 +628,23 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
     setNotices(updated);
     LocalDataService.saveNotices(updated);
 
-    if (isFirebaseActive && db) {
+    if (adminToken) {
+      const res = await fetch('/api/admin/notices', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ item: newNotice })
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.error || 'Failed to save notice on server.');
+      }
+    }
+
+    if (isFirebaseActive && db && auth?.currentUser) {
       try {
         await setDoc(doc(db, 'notices', id), newNotice);
       } catch (e) {
-        console.warn('Saved to LocalStorage (Firestore sync unavailable):', e);
+        console.warn('Saved to server/LocalStorage (Firestore sync unavailable):', e);
       }
     }
     return id;
@@ -504,6 +652,7 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
   const updateNotice = async (id: string, data: Partial<Notice>): Promise<void> => {
     const timestamp = new Date().toISOString();
+    const existing = notices.find((n) => n.id === id);
     const updatePayload = {
       ...data,
       updatedAt: timestamp,
@@ -513,11 +662,24 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
     setNotices(updated);
     LocalDataService.saveNotices(updated);
 
-    if (isFirebaseActive && db) {
+    if (adminToken) {
+      const mergedItem = existing ? { ...existing, ...updatePayload, id } : { ...updatePayload, id };
+      const res = await fetch(`/api/admin/notices/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ updates: mergedItem })
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.error || 'Failed to update notice on server.');
+      }
+    }
+
+    if (isFirebaseActive && db && auth?.currentUser) {
       try {
         await updateDoc(doc(db, 'notices', id), updatePayload);
       } catch (e) {
-        console.warn('Updated in LocalStorage (Firestore sync unavailable):', e);
+        console.warn('Updated in server/LocalStorage (Firestore sync unavailable):', e);
       }
     }
   };
@@ -527,11 +689,22 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
     setNotices(updated);
     LocalDataService.saveNotices(updated);
 
-    if (isFirebaseActive && db) {
+    if (adminToken) {
+      const res = await fetch(`/api/admin/notices/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` }
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.error || 'Failed to delete notice on server.');
+      }
+    }
+
+    if (isFirebaseActive && db && auth?.currentUser) {
       try {
         await deleteDoc(doc(db, 'notices', id));
       } catch (e) {
-        console.warn('Deleted from LocalStorage (Firestore sync unavailable):', e);
+        console.warn('Deleted from server/LocalStorage (Firestore sync unavailable):', e);
       }
     }
   };
@@ -551,11 +724,23 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
     setNews(updated);
     LocalDataService.saveNews(updated);
 
-    if (isFirebaseActive && db) {
+    if (adminToken) {
+      const res = await fetch('/api/admin/news', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ item: newItem })
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.error || 'Failed to save news article on server.');
+      }
+    }
+
+    if (isFirebaseActive && db && auth?.currentUser) {
       try {
         await setDoc(doc(db, 'news', id), newItem);
       } catch (e) {
-        console.warn('Saved news to LocalStorage:', e);
+        console.warn('Saved news to server/LocalStorage:', e);
       }
     }
     return id;
@@ -563,6 +748,7 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
   const updateNews = async (id: string, data: Partial<NewsArticle>): Promise<void> => {
     const timestamp = new Date().toISOString();
+    const existing = news.find((n) => n.id === id);
     const updatePayload = {
       ...data,
       updatedAt: timestamp,
@@ -572,11 +758,24 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
     setNews(updated);
     LocalDataService.saveNews(updated);
 
-    if (isFirebaseActive && db) {
+    if (adminToken) {
+      const mergedItem = existing ? { ...existing, ...updatePayload, id } : { ...updatePayload, id };
+      const res = await fetch(`/api/admin/news/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ updates: mergedItem })
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.error || 'Failed to update news article on server.');
+      }
+    }
+
+    if (isFirebaseActive && db && auth?.currentUser) {
       try {
         await updateDoc(doc(db, 'news', id), updatePayload);
       } catch (e) {
-        console.warn('Updated news in LocalStorage:', e);
+        console.warn('Updated news in server/LocalStorage:', e);
       }
     }
   };
@@ -586,11 +785,22 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
     setNews(updated);
     LocalDataService.saveNews(updated);
 
-    if (isFirebaseActive && db) {
+    if (adminToken) {
+      const res = await fetch(`/api/admin/news/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` }
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.error || 'Failed to delete news article on server.');
+      }
+    }
+
+    if (isFirebaseActive && db && auth?.currentUser) {
       try {
         await deleteDoc(doc(db, 'news', id));
       } catch (e) {
-        console.warn('Deleted news from LocalStorage:', e);
+        console.warn('Deleted news from server/LocalStorage:', e);
       }
     }
   };
@@ -610,11 +820,23 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
     setEvents(updated);
     LocalDataService.saveEvents(updated);
 
-    if (isFirebaseActive && db) {
+    if (adminToken) {
+      const res = await fetch('/api/admin/events', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ item: newEvent })
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.error || 'Failed to save event on server.');
+      }
+    }
+
+    if (isFirebaseActive && db && auth?.currentUser) {
       try {
         await setDoc(doc(db, 'events', id), newEvent);
       } catch (e) {
-        console.warn('Saved event to LocalStorage:', e);
+        console.warn('Saved event to server/LocalStorage:', e);
       }
     }
     return id;
@@ -622,6 +844,7 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
   const updateEvent = async (id: string, data: Partial<EventItem>): Promise<void> => {
     const timestamp = new Date().toISOString();
+    const existing = events.find((e) => e.id === id);
     const updatePayload = {
       ...data,
       updatedAt: timestamp,
@@ -631,11 +854,24 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
     setEvents(updated);
     LocalDataService.saveEvents(updated);
 
-    if (isFirebaseActive && db) {
+    if (adminToken) {
+      const mergedItem = existing ? { ...existing, ...updatePayload, id } : { ...updatePayload, id };
+      const res = await fetch(`/api/admin/events/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ updates: mergedItem })
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.error || 'Failed to update event on server.');
+      }
+    }
+
+    if (isFirebaseActive && db && auth?.currentUser) {
       try {
         await updateDoc(doc(db, 'events', id), updatePayload);
       } catch (e) {
-        console.warn('Updated event in LocalStorage:', e);
+        console.warn('Updated event in server/LocalStorage:', e);
       }
     }
   };
@@ -645,11 +881,22 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
     setEvents(updated);
     LocalDataService.saveEvents(updated);
 
-    if (isFirebaseActive && db) {
+    if (adminToken) {
+      const res = await fetch(`/api/admin/events/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` }
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.error || 'Failed to delete event on server.');
+      }
+    }
+
+    if (isFirebaseActive && db && auth?.currentUser) {
       try {
         await deleteDoc(doc(db, 'events', id));
       } catch (e) {
-        console.warn('Deleted event from LocalStorage:', e);
+        console.warn('Deleted event from server/LocalStorage:', e);
       }
     }
   };
@@ -667,17 +914,17 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
     LocalDataService.saveDepartments(updated);
 
     if (adminToken) {
-      try {
-        await fetch(`/api/admin/departments/${encodeURIComponent(id)}`, {
-          method: 'PATCH',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${adminToken}`
-          },
-          body: JSON.stringify({ updates: updatePayload })
-        });
-      } catch (e) {
-        console.warn('Department server sync unavailable:', e);
+      const res = await fetch(`/api/admin/departments/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`
+        },
+        body: JSON.stringify({ updates: updatePayload })
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.error || 'Failed to update department on server.');
       }
     }
 
@@ -685,7 +932,7 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
       try {
         await updateDoc(doc(db, 'departments', id), updatePayload);
       } catch (e) {
-        console.warn('Updated department in LocalStorage:', e);
+        console.warn('Updated department in server/LocalStorage:', e);
       }
     }
   };
@@ -702,11 +949,23 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
     setSiteSettings(updated);
     LocalDataService.saveSiteSettings(updated);
 
-    if (isFirebaseActive && db) {
+    if (adminToken) {
+      const res = await fetch('/api/admin/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ updates: updatePayload })
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.error || 'Failed to save site settings on server.');
+      }
+    }
+
+    if (isFirebaseActive && db && auth?.currentUser) {
       try {
         await updateDoc(doc(db, 'siteSettings', siteSettings.id || 'general'), updatePayload);
       } catch (e) {
-        console.warn('Updated settings in LocalStorage:', e);
+        console.warn('Updated settings in server/LocalStorage:', e);
       }
     }
   };
@@ -849,11 +1108,23 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
     setImportantLinks(updated);
     LocalDataService.saveImportantLinks(updated);
 
-    if (isFirebaseActive && db) {
+    if (adminToken) {
+      const res = await fetch('/api/admin/links', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ item: newLink })
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.error || 'Failed to save link on server.');
+      }
+    }
+
+    if (isFirebaseActive && db && auth?.currentUser) {
       try {
         await setDoc(doc(db, 'importantLinks', id), newLink);
       } catch (e) {
-        console.warn('Saved important link in LocalStorage:', e);
+        console.warn('Saved important link in server/LocalStorage:', e);
       }
     }
     return id;
@@ -864,11 +1135,22 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
     setImportantLinks(updated);
     LocalDataService.saveImportantLinks(updated);
 
-    if (isFirebaseActive && db) {
+    if (adminToken) {
+      const res = await fetch(`/api/admin/links/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` }
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.error || 'Failed to delete link on server.');
+      }
+    }
+
+    if (isFirebaseActive && db && auth?.currentUser) {
       try {
         await deleteDoc(doc(db, 'importantLinks', id));
       } catch (e) {
-        console.warn('Deleted link from LocalStorage:', e);
+        console.warn('Deleted link from server/LocalStorage:', e);
       }
     }
   };
@@ -890,11 +1172,21 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
     setInquiries(updated);
     LocalDataService.saveInquiries(updated);
 
+    try {
+      await fetch('/api/inquiries', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ inquiry: newInquiry })
+      });
+    } catch {
+      // Offline / fallback
+    }
+
     if (isFirebaseActive && db) {
       try {
         await setDoc(doc(db, 'inquiries', id), newInquiry);
       } catch (e) {
-        console.warn('Saved contact inquiry in LocalStorage:', e);
+        console.warn('Saved contact inquiry in server/LocalStorage:', e);
       }
     }
     return id;
@@ -918,11 +1210,23 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
     setLibraryBooks(updated);
     LocalDataService.saveLibraryBooks(updated);
 
-    if (isFirebaseActive && db) {
+    if (adminToken) {
+      const res = await fetch('/api/admin/library', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ item: newBook })
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.error || 'Failed to save library document on server.');
+      }
+    }
+
+    if (isFirebaseActive && db && auth?.currentUser) {
       try {
         await setDoc(doc(db, 'libraryBooks', id), newBook);
       } catch (e) {
-        console.warn('Saved book to LocalStorage:', e);
+        console.warn('Saved book to server/LocalStorage:', e);
       }
     }
     return id;
@@ -930,15 +1234,29 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
 
   const updateLibraryBook = async (id: string, data: Partial<LibraryBook>): Promise<void> => {
     const timestamp = new Date().toISOString();
+    const existing = libraryBooks.find((b) => b.id === id);
     const updated = libraryBooks.map((b) => (b.id === id ? { ...b, ...data, updatedAt: timestamp } : b));
     setLibraryBooks(updated);
     LocalDataService.saveLibraryBooks(updated);
 
-    if (isFirebaseActive && db) {
+    if (adminToken) {
+      const mergedItem = existing ? { ...existing, ...data, updatedAt: timestamp, id } : { ...data, updatedAt: timestamp, id };
+      const res = await fetch(`/api/admin/library/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ updates: mergedItem })
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.error || 'Failed to update library document on server.');
+      }
+    }
+
+    if (isFirebaseActive && db && auth?.currentUser) {
       try {
         await updateDoc(doc(db, 'libraryBooks', id), { ...data, updatedAt: timestamp });
       } catch (e) {
-        console.warn('Updated book in LocalStorage:', e);
+        console.warn('Updated book in server/LocalStorage:', e);
       }
     }
   };
@@ -948,11 +1266,22 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
     setLibraryBooks(updated);
     LocalDataService.saveLibraryBooks(updated);
 
-    if (isFirebaseActive && db) {
+    if (adminToken) {
+      const res = await fetch(`/api/admin/library/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` }
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.error || 'Failed to delete library document on server.');
+      }
+    }
+
+    if (isFirebaseActive && db && auth?.currentUser) {
       try {
         await deleteDoc(doc(db, 'libraryBooks', id));
       } catch (e) {
-        console.warn('Deleted book from LocalStorage:', e);
+        console.warn('Deleted book from server/LocalStorage:', e);
       }
     }
   };
@@ -965,11 +1294,17 @@ export const CollegeDataProvider: React.FC<{ children: React.ReactNode }> = ({ c
     setLibraryBooks(updated);
     LocalDataService.saveLibraryBooks(updated);
 
+    try {
+      await fetch(`/api/library/${encodeURIComponent(id)}/download`, { method: 'POST' });
+    } catch {
+      // Non-blocking
+    }
+
     if (isFirebaseActive && db) {
       try {
         await updateDoc(doc(db, 'libraryBooks', id), { downloadCount: newCount, updatedAt: timestamp });
       } catch (e) {
-        // Local count updated
+        // Local/server count updated
       }
     }
   };

@@ -25,6 +25,7 @@ import {
   handleFirestoreError,
   OperationType
 } from '../lib/firebase.ts';
+import { getAdminApiToken } from '../lib/adminSessionToken.ts';
 import { onAuthStateChanged } from 'firebase/auth';
 import {
   collection,
@@ -72,6 +73,10 @@ function hasFirebaseAuthSession(): boolean {
   return Boolean(isFirebaseActive && db && auth?.currentUser);
 }
 
+function hasServerAdminSession(): boolean {
+  return Boolean(getAdminApiToken());
+}
+
 function clampNumber(value: number, min: number, max: number, fallback: number): number {
   if (typeof value !== 'number' || Number.isNaN(value)) return fallback;
   return Math.min(max, Math.max(min, Math.round(value)));
@@ -82,17 +87,64 @@ function mirrorSmartSessionsToIndexedDb(): void {
   void OfflineAttendanceDb.saveSmartSessions(all);
 }
 
+function mergeRemoteActiveSmartSessions(remote: SmartAttendanceSession[]): void {
+  const remoteIds = new Set(remote.map((r) => r.id));
+  const local = LocalDataService.getSmartAttendanceSessions();
+  const map = new Map<string, SmartAttendanceSession>();
+
+  local.forEach((s) => {
+    if (s.isActive && s.syncStatus === 'synced' && !remoteIds.has(s.id)) {
+      map.set(s.id, {
+        ...s,
+        isActive: false,
+        endedAt: s.endedAt || new Date().toISOString()
+      });
+    } else {
+      map.set(s.id, s);
+    }
+  });
+
+  remote.forEach((remoteSess) => {
+    const normalizedRemote: SmartAttendanceSession = {
+      ...remoteSess,
+      syncStatus: 'synced'
+    };
+    const prev = map.get(remoteSess.id);
+    if (prev) {
+      let mergedEntries = [...(normalizedRemote.entries || [])];
+      (prev.entries || []).forEach((entry) => {
+        const merged = mergeSmartSessionEntries(mergedEntries, entry);
+        mergedEntries = merged.entries;
+      });
+      map.set(remoteSess.id, {
+        ...normalizedRemote,
+        entries: mergedEntries,
+        presentCount: mergedEntries.length,
+        syncStatus: 'synced'
+      });
+    } else {
+      map.set(remoteSess.id, normalizedRemote);
+    }
+  });
+
+  const merged = Array.from(map.values()).sort((a, b) =>
+    (b.startTime || '').localeCompare(a.startTime || '')
+  );
+  LocalDataService.saveSmartAttendanceSessions(merged);
+  mirrorSmartSessionsToIndexedDb();
+}
+
 export const SmartAttendanceService = {
   /**
    * Starts automatic background publishing for pending/failed Smart GPS sessions
-   * whenever Google Faculty Admin authentication completes or internet returns.
+   * whenever Admin authentication is active or internet returns.
    */
   startAutoSync(): void {
     if (smartAutoSyncInitialized || typeof window === 'undefined') return;
     smartAutoSyncInitialized = true;
 
     const triggerSync = () => {
-      if (isBrowserOnline() && hasFirebaseAuthSession()) {
+      if (isBrowserOnline() && (hasServerAdminSession() || hasFirebaseAuthSession())) {
         void this.syncPendingSmartSessions();
       }
     };
@@ -113,7 +165,7 @@ export const SmartAttendanceService = {
    * once authenticated with Google Faculty Admin.
    */
   async syncPendingSmartSessions(): Promise<number> {
-    if (!isBrowserOnline() || !hasFirebaseAuthSession() || !db) return 0;
+    if (!isBrowserOnline() || (!hasServerAdminSession() && !hasFirebaseAuthSession())) return 0;
 
     const now = new Date();
     const candidates = LocalDataService.getSmartAttendanceSessions().filter(
@@ -197,7 +249,47 @@ export const SmartAttendanceService = {
     LocalDataService.saveSmartSession(session);
     mirrorSmartSessionsToIndexedDb();
 
-    // Publish to Firestore only when authenticated with a real Firebase Faculty/Admin session
+    // Publish to server API (when password-signed-in Admin) and/or Firestore (when Firebase auth active)
+    const adminToken = getAdminApiToken();
+    if (adminToken) {
+      try {
+        const res = await fetch('/api/admin/smart-attendance', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`
+          },
+          body: JSON.stringify({
+            session: {
+              ...session,
+              syncStatus: 'synced',
+              lastSyncedAt: nowIso
+            }
+          })
+        });
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => ({}));
+          throw new Error(errBody?.error || `Server publish failed (HTTP ${res.status})`);
+        }
+        const data = (await res.json()) as { session?: SmartAttendanceSession };
+        session = {
+          ...(data.session || session),
+          syncStatus: 'synced',
+          lastSyncedAt: new Date().toISOString(),
+          syncError: undefined
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Server sync failed';
+        session = {
+          ...session,
+          syncStatus: 'failed',
+          syncError: msg
+        };
+      }
+      LocalDataService.saveSmartSession(session);
+      mirrorSmartSessionsToIndexedDb();
+    }
+
     if (hasFirebaseAuthSession() && db) {
       try {
         const cleanPayload = sanitizeForFirestore({
@@ -221,21 +313,22 @@ export const SmartAttendanceService = {
         try {
           handleFirestoreError(err, OperationType.CREATE, `smartAttendanceSessions/${id}`);
         } catch {
-          // Recorded on session syncError below
+          // Recorded only if server didn't sync
         }
-        const message = err instanceof Error ? err.message : 'Firebase sync failed';
-        session = {
-          ...session,
-          syncStatus: 'failed',
-          syncError: message.toLowerCase().includes('permission')
-            ? 'Faculty Google Admin login required to publish live GPS session to Firebase.'
-            : 'Saved on this device; Firebase cloud publish failed. Tap Retry Sync.'
-        };
+        if (!adminToken) {
+          const message = err instanceof Error ? err.message : 'Firebase sync failed';
+          session = {
+            ...session,
+            syncStatus: 'failed',
+            syncError: message.toLowerCase().includes('permission')
+              ? 'Administrator sign-in required to publish live GPS session.'
+              : 'Saved on this device; server publish failed. Tap Retry Sync.'
+          };
+        }
       }
       LocalDataService.saveSmartSession(session);
       mirrorSmartSessionsToIndexedDb();
-    } else {
-      // Local Development Admin mode (no Firebase Auth token): keep cleanly saved locally as 'pending'
+    } else if (!adminToken) {
       session = {
         ...session,
         syncStatus: 'pending',
@@ -250,20 +343,23 @@ export const SmartAttendanceService = {
   },
 
   /**
-   * Retries publishing a pending or failed Smart GPS session to Firebase Firestore.
+   * Retries publishing a pending or failed Smart GPS session to the server API / Firestore.
    */
   async retrySyncSmartSession(sessionId: string): Promise<SmartAttendanceSession | null> {
     const sessions = LocalDataService.getSmartAttendanceSessions();
     const existing = sessions.find((s) => s.id === sessionId);
-    if (!existing || !isBrowserOnline() || !isFirebaseActive || !db) {
+    if (!existing || !isBrowserOnline()) {
       return existing || null;
     }
 
-    if (!auth?.currentUser) {
+    const adminToken = getAdminApiToken();
+    const canFb = hasFirebaseAuthSession() && db;
+
+    if (!adminToken && !canFb) {
       const pendingLocal: SmartAttendanceSession = {
         ...existing,
         syncStatus: 'pending',
-        syncError: 'Connect your Google Faculty Admin account to publish this live session to Firebase.'
+        syncError: 'Sign in via Admin Login to publish this live session to the server.'
       };
       LocalDataService.saveSmartSession(pendingLocal);
       mirrorSmartSessionsToIndexedDb();
@@ -291,7 +387,25 @@ export const SmartAttendanceService = {
       });
       delete payload.syncError;
 
-      await setDoc(doc(db, 'smartAttendanceSessions', existing.id), payload);
+      if (adminToken) {
+        const res = await fetch('/api/admin/smart-attendance', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`
+          },
+          body: JSON.stringify({ session: payload })
+        });
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => ({}));
+          throw new Error(errBody?.error || `Server publish failed (HTTP ${res.status})`);
+        }
+      }
+
+      if (canFb && db) {
+        await setDoc(doc(db, 'smartAttendanceSessions', existing.id), payload);
+      }
+
       const synced: SmartAttendanceSession = {
         ...existing,
         updatedAt: syncedAt,
@@ -304,18 +418,13 @@ export const SmartAttendanceService = {
       notifySmartSessionChange({ type: 'SESSION_SYNCED', session: synced });
       return synced;
     } catch (err) {
-      try {
-        handleFirestoreError(err, OperationType.WRITE, `smartAttendanceSessions/${existing.id}`);
-      } catch {
-        // Captured below
-      }
       const failed: SmartAttendanceSession = {
         ...existing,
         syncStatus: 'failed',
         syncError:
-          err instanceof Error && err.message.toLowerCase().includes('permission')
-            ? 'Sign in with your Google Faculty Admin account to publish to Firebase.'
-            : 'Unable to reach Firebase. Retry when connection stabilizes.'
+          err instanceof Error && err.message.toLowerCase().includes('401')
+            ? 'Sign in via Admin Login to publish live GPS sessions.'
+            : 'Unable to reach server. Retry when connection stabilizes.'
       };
       LocalDataService.saveSmartSession(failed);
       mirrorSmartSessionsToIndexedDb();
@@ -324,14 +433,33 @@ export const SmartAttendanceService = {
   },
 
   /**
-   * Finds an active live session directly by its 6-digit temporary code (Firestore + local cache).
-   * Allows students to join immediately by code even before real-time radar hydration completes.
+   * Finds an active live session directly by its 6-digit temporary code (Server API + Firestore + local cache).
    */
   async findActiveSessionByCode(codeInput: string): Promise<SmartAttendanceSession | null> {
     const cleanCode = (codeInput || '').trim().toUpperCase();
     if (cleanCode.length < 4) return null;
 
     const now = new Date();
+
+    if (isBrowserOnline()) {
+      try {
+        const res = await fetch(`/api/smart-attendance/code/${encodeURIComponent(cleanCode)}`, {
+          headers: { Accept: 'application/json' }
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { session?: SmartAttendanceSession };
+          if (data?.session && data.session.isActive && now <= new Date(data.session.expiresAt)) {
+            const hydrated = { ...data.session, syncStatus: 'synced' as const };
+            LocalDataService.saveSmartSession(hydrated);
+            mirrorSmartSessionsToIndexedDb();
+            return hydrated;
+          }
+        }
+      } catch {
+        // Fallback to Firestore / local cache
+      }
+    }
+
     const localMatch = LocalDataService.getSmartAttendanceSessions().find(
       (s) =>
         s.isActive &&
@@ -437,6 +565,48 @@ export const SmartAttendanceService = {
     };
     channel?.addEventListener('message', handleBroadcast);
 
+    const pullServerActiveSessions = async () => {
+      if (!isBrowserOnline()) return;
+      try {
+        const res = await fetch('/api/smart-attendance/active', {
+          headers: { Accept: 'application/json' }
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as { sessions?: SmartAttendanceSession[] };
+        if (Array.isArray(data.sessions)) {
+          mergeRemoteActiveSmartSessions(data.sessions);
+          emitLocal();
+        }
+      } catch {
+        // Ignore transient network errors
+      }
+    };
+
+    void pullServerActiveSessions();
+
+    // Listen to SSE updates from server + lightweight poll for serverless (Vercel) live updates
+    let eventSource: EventSource | null = null;
+    if (typeof EventSource !== 'undefined') {
+      try {
+        eventSource = new EventSource('/api/cms/events');
+        eventSource.onmessage = (event) => {
+          try {
+            const payload = JSON.parse(event.data) as { resource?: string };
+            if (payload.resource === 'smartAttendance') {
+              void pullServerActiveSessions();
+            }
+          } catch {
+            // Ignore malformed keepalive frames
+          }
+        };
+      } catch {
+        // Fallback cleanly
+      }
+    }
+    const pollInterval = setInterval(() => {
+      void pullServerActiveSessions();
+    }, 6000);
+
     // Listen to Firestore real-time active sessions when online
     let unsubscribeFirestore = () => {};
     if (isFirebaseActive && db) {
@@ -455,49 +625,7 @@ export const SmartAttendanceService = {
               id: d.id,
               syncStatus: 'synced' as const
             }));
-            const remoteIds = new Set(remote.map((r) => r.id));
-            const local = LocalDataService.getSmartAttendanceSessions();
-            const map = new Map<string, SmartAttendanceSession>();
-
-            // Reconcile local cache: any previously synced session that is no longer active in Firestore
-            // was ended/finalized by the teacher on another device — close it locally immediately.
-            local.forEach((s) => {
-              if (s.isActive && s.syncStatus === 'synced' && !remoteIds.has(s.id)) {
-                map.set(s.id, {
-                  ...s,
-                  isActive: false,
-                  endedAt: s.endedAt || new Date().toISOString()
-                });
-              } else {
-                map.set(s.id, s);
-              }
-            });
-
-            remote.forEach((remoteSess) => {
-              const prev = map.get(remoteSess.id);
-              if (prev) {
-                // Union entries so neither local nor remote verified check-ins are lost
-                let mergedEntries = [...(remoteSess.entries || [])];
-                (prev.entries || []).forEach((entry) => {
-                  const merged = mergeSmartSessionEntries(mergedEntries, entry);
-                  mergedEntries = merged.entries;
-                });
-                map.set(remoteSess.id, {
-                  ...remoteSess,
-                  entries: mergedEntries,
-                  presentCount: mergedEntries.length,
-                  syncStatus: 'synced'
-                });
-              } else {
-                map.set(remoteSess.id, remoteSess);
-              }
-            });
-
-            const merged = Array.from(map.values()).sort((a, b) =>
-              (b.startTime || '').localeCompare(a.startTime || '')
-            );
-            LocalDataService.saveSmartAttendanceSessions(merged);
-            mirrorSmartSessionsToIndexedDb();
+            mergeRemoteActiveSmartSessions(remote);
             callback(this.getActiveSessions(filters));
           },
           (err) => {
@@ -510,6 +638,8 @@ export const SmartAttendanceService = {
     }
 
     return () => {
+      clearInterval(pollInterval);
+      eventSource?.close();
       inTabListeners.delete(emitLocal);
       channel?.removeEventListener('message', handleBroadcast);
       unsubscribeFirestore();
@@ -613,7 +743,49 @@ export const SmartAttendanceService = {
       return preCheck;
     }
 
-    // Atomic Firestore transaction so concurrent students never overwrite each other
+    // Authoritative server check-in (works across all student & faculty devices without Google Sign-In)
+    try {
+      const checkinRes = await fetch('/api/smart-attendance/checkin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({
+          sessionId: resolvedSessionId,
+          student,
+          authenticatedStudentId,
+          deviceId,
+          submittedCode,
+          location
+        })
+      });
+      if ((checkinRes.headers.get('content-type') || '').includes('application/json')) {
+        const data = (await checkinRes.json()) as AttendanceVerificationResult & {
+          session?: SmartAttendanceSession;
+        };
+        if (checkinRes.ok && data.isSuccess && data.session) {
+          const committed: SmartAttendanceSession = {
+            ...data.session,
+            syncStatus: 'synced',
+            lastSyncedAt: new Date().toISOString()
+          };
+          LocalDataService.saveSmartSession(committed);
+          mirrorSmartSessionsToIndexedDb();
+          notifySmartSessionChange({
+            type: 'STUDENT_JOINED',
+            sessionId: committed.id,
+            entry: data.entry
+          });
+          return data;
+        }
+        // If server explicitly rejected for GPS/code/anti-proxy/expired/duplicate reason (not 404 fallback), return it
+        if (checkinRes.status !== 404) {
+          return data;
+        }
+      }
+    } catch {
+      // Fallback cleanly to Firestore transaction / local mode
+    }
+
+    // Atomic Firestore transaction fallback if session is synced only in Firestore
     if (isFirebaseActive && db && (existsInFirestore || session.syncStatus === 'synced')) {
       const firestoreDb = db;
       const sessionRef = doc(firestoreDb, 'smartAttendanceSessions', resolvedSessionId);
@@ -795,6 +967,29 @@ export const SmartAttendanceService = {
     LocalDataService.saveSmartSession(updatedSession);
     mirrorSmartSessionsToIndexedDb();
 
+    if (hasServerAdminSession() && isBrowserOnline()) {
+      try {
+        await fetch(`/api/admin/smart-attendance/${encodeURIComponent(session.id)}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${getAdminApiToken()}`
+          },
+          body: JSON.stringify({
+            updates: {
+              centerLatitude: params.latitude,
+              centerLongitude: params.longitude,
+              classroomName: nextName,
+              radiusMeters: nextRadius,
+              updatedAt: nowIso
+            }
+          })
+        });
+      } catch (err) {
+        console.warn('Classroom GPS re-pin saved locally:', err);
+      }
+    }
+
     if (hasFirebaseAuthSession() && db && session.syncStatus === 'synced' && isBrowserOnline()) {
       try {
         await updateDoc(doc(db, 'smartAttendanceSessions', session.id), {
@@ -823,10 +1018,30 @@ export const SmartAttendanceService = {
     reason: string;
   }): Promise<{ success: boolean; message: string; entry?: StudentAttendanceEntry }> {
     const { sessionId, student, teacherEmail, reason } = params;
-    const session = LocalDataService.getSmartAttendanceSessions().find((s) => s.id === sessionId);
+    let session = LocalDataService.getSmartAttendanceSessions().find((s) => s.id === sessionId);
 
     if (!session) {
       return { success: false, message: 'Session not found.' };
+    }
+
+    // Pull freshest active server entries first so concurrent student GPS check-ins aren't overwritten
+    if (hasServerAdminSession() && isBrowserOnline()) {
+      try {
+        const res = await fetch('/api/smart-attendance/active', { headers: { Accept: 'application/json' } });
+        if (res.ok) {
+          const data = (await res.json()) as { sessions?: SmartAttendanceSession[] };
+          const live = data.sessions?.find((s) => s.id === sessionId);
+          if (live) {
+            let union = [...(live.entries || [])];
+            (session.entries || []).forEach((e) => {
+              union = mergeSmartSessionEntries(union, e).entries;
+            });
+            session = { ...live, entries: union, presentCount: union.length };
+          }
+        }
+      } catch {
+        // Proceed with local snapshot
+      }
     }
 
     const entry: StudentAttendanceEntry = {
@@ -853,7 +1068,7 @@ export const SmartAttendanceService = {
           const liveSnap = await transaction.get(sessionRef);
           const baseSession = liveSnap.exists()
             ? ({ ...(liveSnap.data() as SmartAttendanceSession), id: liveSnap.id } as SmartAttendanceSession)
-            : session;
+            : session!;
 
           const mergedCheck = mergeSmartSessionEntries(baseSession.entries || [], entry);
           if (!mergedCheck.added) {
@@ -894,7 +1109,7 @@ export const SmartAttendanceService = {
           };
         }
       } catch (e) {
-        console.warn('Override falling back to local save:', e);
+        console.warn('Override falling back to server/local save:', e);
       }
     }
 
@@ -903,12 +1118,34 @@ export const SmartAttendanceService = {
       return { success: false, message: 'Student is already recorded present.' };
     }
 
+    const nowIso = new Date().toISOString();
     const updatedSession: SmartAttendanceSession = {
       ...session,
       entries: mergedCheck.entries,
       presentCount: mergedCheck.entries.length,
-      updatedAt: new Date().toISOString()
+      updatedAt: nowIso
     };
+
+    if (hasServerAdminSession() && isBrowserOnline()) {
+      try {
+        await fetch(`/api/admin/smart-attendance/${encodeURIComponent(sessionId)}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${getAdminApiToken()}`
+          },
+          body: JSON.stringify({
+            updates: {
+              entries: mergedCheck.entries,
+              presentCount: mergedCheck.entries.length,
+              updatedAt: nowIso
+            }
+          })
+        });
+      } catch {
+        // Non-blocking fallback
+      }
+    }
 
     LocalDataService.saveSmartSession(updatedSession);
     mirrorSmartSessionsToIndexedDb();
@@ -933,6 +1170,27 @@ export const SmartAttendanceService = {
     const ended = LocalDataService.endSmartSession(sessionId);
     mirrorSmartSessionsToIndexedDb();
 
+    if (hasServerAdminSession() && ended && isBrowserOnline()) {
+      try {
+        await fetch(`/api/admin/smart-attendance/${encodeURIComponent(sessionId)}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${getAdminApiToken()}`
+          },
+          body: JSON.stringify({
+            updates: {
+              isActive: false,
+              endedAt: ended.endedAt || new Date().toISOString(),
+              updatedAt: new Date().toISOString()
+            }
+          })
+        });
+      } catch (err) {
+        console.warn('Session ended locally:', err);
+      }
+    }
+
     if (hasFirebaseAuthSession() && db && ended && ended.syncStatus === 'synced' && isBrowserOnline()) {
       try {
         await updateDoc(doc(db, 'smartAttendanceSessions', sessionId), {
@@ -950,7 +1208,7 @@ export const SmartAttendanceService = {
   },
 
   /**
-   * Extends active session duration by additional minutes (capped at 240 mins per Firestore schema)
+   * Extends active session duration by additional minutes (capped at 240 mins per schema)
    */
   async extendSession(
     sessionId: string,
@@ -976,6 +1234,27 @@ export const SmartAttendanceService = {
     LocalDataService.saveSmartSession(updatedSession);
     mirrorSmartSessionsToIndexedDb();
 
+    if (hasServerAdminSession() && isBrowserOnline()) {
+      try {
+        await fetch(`/api/admin/smart-attendance/${encodeURIComponent(sessionId)}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${getAdminApiToken()}`
+          },
+          body: JSON.stringify({
+            updates: {
+              expiresAt: newExpiry,
+              durationMinutes: nextDuration,
+              updatedAt: updatedSession.updatedAt
+            }
+          })
+        });
+      } catch (e) {
+        console.warn('Session extension saved locally:', e);
+      }
+    }
+
     if (hasFirebaseAuthSession() && db && session.syncStatus === 'synced' && isBrowserOnline()) {
       try {
         await updateDoc(doc(db, 'smartAttendanceSessions', sessionId), {
@@ -995,7 +1274,7 @@ export const SmartAttendanceService = {
   /**
    * Converts a Smart GPS Session into a permanent official AttendanceSession record (Register)
    * using AttendanceSyncService for deterministic duplicate prevention, durable offline persistence,
-   * and automatic Firebase sync with retry support.
+   * and automatic server/cloud sync with retry support.
    */
   async finalizeSmartSessionToRegister(params: {
     smartSession: SmartAttendanceSession;
@@ -1006,7 +1285,33 @@ export const SmartAttendanceService = {
     const { allClassStudents, slotOrHour, teacherEmail } = params;
     let smartSession = params.smartSession;
 
-    // Pull freshest live Firestore check-ins before finalizing so last-second student verifications are included
+    // Pull freshest live server check-ins before finalizing
+    if (isBrowserOnline() && smartSession.code) {
+      try {
+        const res = await fetch(
+          `/api/smart-attendance/code/${encodeURIComponent(smartSession.code)}`,
+          { headers: { Accept: 'application/json' } }
+        );
+        if (res.ok) {
+          const data = (await res.json()) as { session?: SmartAttendanceSession };
+          if (data?.session) {
+            let mergedEntries = [...(data.session.entries || [])];
+            (smartSession.entries || []).forEach((entry) => {
+              mergedEntries = mergeSmartSessionEntries(mergedEntries, entry).entries;
+            });
+            smartSession = {
+              ...smartSession,
+              entries: mergedEntries,
+              presentCount: mergedEntries.length
+            };
+          }
+        }
+      } catch {
+        // Fallback below
+      }
+    }
+
+    // Pull freshest live Firestore check-ins before finalizing
     if (isFirebaseActive && db && isBrowserOnline() && smartSession.syncStatus === 'synced') {
       try {
         const snap = await Promise.race([
@@ -1026,7 +1331,7 @@ export const SmartAttendanceService = {
           };
         }
       } catch {
-        // Proceed with local entries if Firestore fetch timed out
+        // Proceed with local/server entries
       }
     }
 

@@ -23,6 +23,7 @@ import type {
 } from '../types/index.ts';
 import { LocalDataService } from './localStorageData.ts';
 import { OfflineAttendanceDb } from './offlineAttendanceDb.ts';
+import { getAdminApiToken } from '../lib/adminSessionToken.ts';
 import {
   buildAttendanceDedupeKey,
   buildDeterministicSessionId,
@@ -106,17 +107,14 @@ function formatSyncFailureReason(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
   const lower = raw.toLowerCase();
 
-  if (lower.includes('missing or insufficient permissions') || lower.includes('permission-denied')) {
-    if (!auth?.currentUser) {
-      return 'Faculty Google sign-in required to write to Firebase. Sign in via Admin Login and tap Retry.';
-    }
-    return 'Firebase permission denied. Ensure your Google account is an authorized KCT faculty admin.';
+  if (lower.includes('missing or insufficient permissions') || lower.includes('permission-denied') || lower.includes('401')) {
+    return 'Administrator sign-in required to sync attendance. Sign in via Admin Login and tap Retry.';
   }
   if (lower.includes('offline') || lower.includes('network') || lower.includes('unavailable') || lower.includes('timeout')) {
-    return 'Network unavailable while contacting Firebase. Will retry automatically when connection stabilizes.';
+    return 'Network unavailable while syncing attendance. Will retry automatically when connection stabilizes.';
   }
   if (lower.includes('quota')) {
-    return 'Firebase daily write quota reached. Your attendance remains safely stored locally.';
+    return 'Cloud daily write quota reached. Your attendance remains safely stored locally.';
   }
   return raw.length > 180 ? `${raw.slice(0, 177)}...` : raw;
 }
@@ -251,7 +249,27 @@ class AttendanceSyncEngine {
       this.cleanupFns.push(unsubAuth);
     }
 
-    // Stream live attendance sessions from Firestore so Admin saves appear immediately on the public board
+    // Stream live attendance updates via server SSE so Admin saves appear immediately on the public board
+    if (typeof EventSource !== 'undefined') {
+      try {
+        const es = new EventSource('/api/cms/events');
+        es.onmessage = (event) => {
+          try {
+            const payload = JSON.parse(event.data) as { resource?: string };
+            if (payload.resource === 'attendance') {
+              void this.hydrateFromFirestore();
+            }
+          } catch {
+            // Ignore malformed keepalive frames
+          }
+        };
+        this.cleanupFns.push(() => es.close());
+      } catch {
+        // Ignore SSE fallback
+      }
+    }
+
+    // Stream live attendance sessions from Firestore when active
     if (isFirebaseActive && db) {
       const liveQuery = query(collection(db, 'attendanceSessions'), limit(200));
       const unsubLive = onSnapshot(
@@ -403,8 +421,12 @@ class AttendanceSyncEngine {
     this.persistQueue(updatedQueue);
     this.emit(true);
 
-    // If offline or in local dev mode without Firebase Auth, stay safely queued as 'pending'
-    if (!onlineNow || !isFirebaseActive || !db || !auth?.currentUser) {
+    const adminToken = getAdminApiToken();
+    const canSyncServer = Boolean(adminToken);
+    const canSyncFirebase = Boolean(isFirebaseActive && db && auth?.currentUser);
+
+    // If offline or neither server Admin token nor Firebase Auth is active, stay safely queued as 'pending'
+    if (!onlineNow || (!canSyncServer && !canSyncFirebase)) {
       return {
         savedSession,
         sessions: updatedSessions,
@@ -413,7 +435,7 @@ class AttendanceSyncEngine {
       };
     }
 
-    // Online: immediately attempt real Firebase sync
+    // Online: immediately attempt real server + cloud sync
     const result = await this.syncSingleItem(queueItem.id);
     const refreshedSessions = LocalDataService.getAttendanceSessions();
     const refreshedSession =
@@ -435,7 +457,31 @@ class AttendanceSyncEngine {
   }
 
   /**
-   * Syncs a single queued attendance session to Firebase Firestore with duplicate prevention.
+   * Deletes an attendance session locally and on the server when authenticated.
+   */
+  public async deleteSession(sessionId: string): Promise<AttendanceSession[]> {
+    const remaining = LocalDataService.getAttendanceSessions().filter((s) => s.id !== sessionId);
+    this.persistSessions(remaining);
+    const remainingQueue = this.getQueue().filter((q) => q.sessionId !== sessionId && q.id !== sessionId);
+    this.persistQueue(remainingQueue);
+    this.emit(true);
+
+    const adminToken = getAdminApiToken();
+    if (checkNavigatorOnline() && adminToken) {
+      try {
+        await fetch(`/api/admin/attendance/${encodeURIComponent(sessionId)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${adminToken}` }
+        });
+      } catch (err) {
+        console.warn('Server attendance deletion skipped:', err);
+      }
+    }
+    return remaining;
+  }
+
+  /**
+   * Syncs a single queued attendance session to the server API (and Firestore when signed in).
    */
   public async syncSingleItem(
     queueId: string
@@ -448,15 +494,15 @@ class AttendanceSyncEngine {
       return { status: 'pending', error: 'Device is offline. Will auto-sync when internet returns.' };
     }
 
-    if (!isFirebaseActive || !db) {
-      return { status: 'failed', error: 'Firebase Firestore is not configured.' };
-    }
+    const adminToken = getAdminApiToken();
+    const canSyncServer = Boolean(adminToken);
+    const canSyncFirebase = Boolean(isFirebaseActive && db && auth?.currentUser);
 
-    if (!auth?.currentUser) {
+    if (!canSyncServer && !canSyncFirebase) {
       this.emit(false);
       return {
         status: 'pending',
-        error: 'Connect your Google Faculty Admin account to sync pending registers to Firebase.'
+        error: 'Sign in via Admin Login to sync pending attendance registers to the server.'
       };
     }
 
@@ -489,28 +535,29 @@ class AttendanceSyncEngine {
     });
 
     try {
-      const firestoreDb = db;
       const dedupeKey = session.dedupeKey || buildAttendanceDedupeKey(session);
-
-      // 2. Remote duplicate prevention check: reuse remote doc ID if another device already created this exact lecture slot
       let targetDocId = session.id;
-      try {
-        const dupQuery = query(
-          collection(firestoreDb, 'attendanceSessions'),
-          where('dedupeKey', '==', dedupeKey),
-          limit(1)
-        );
-        const dupSnap = await Promise.race([
-          getDocs(dupQuery),
-          new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error('Firestore duplicate-check timeout')), 6000)
-          )
-        ]);
-        if (!dupSnap.empty) {
-          targetDocId = dupSnap.docs[0].id;
+
+      // 2. If Firebase Auth session is active, check duplicate doc ID in Firestore
+      if (canSyncFirebase && db) {
+        try {
+          const dupQuery = query(
+            collection(db, 'attendanceSessions'),
+            where('dedupeKey', '==', dedupeKey),
+            limit(1)
+          );
+          const dupSnap = await Promise.race([
+            getDocs(dupQuery),
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error('Firestore duplicate-check timeout')), 6000)
+            )
+          ]);
+          if (!dupSnap.empty) {
+            targetDocId = dupSnap.docs[0].id;
+          }
+        } catch {
+          // Proceed with deterministic session.id
         }
-      } catch {
-        // Proceed with deterministic session.id if read timed out or rules restrict query
       }
 
       const syncedAt = new Date().toISOString();
@@ -523,16 +570,33 @@ class AttendanceSyncEngine {
         lastSyncAttemptAt: attemptTime,
         updatedAt: session.updatedAt || syncedAt
       });
-      // Strip transient client-only error fields before cloud write
       delete payloadToWrite.syncError;
 
-      // 3. Idempotent write to Firestore
-      await Promise.race([
-        setDoc(doc(firestoreDb, 'attendanceSessions', targetDocId), payloadToWrite),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('Firestore write timeout (network slow)')), 10000)
-        )
-      ]);
+      // 3A. Primary server API sync (using verified Admin Bearer token)
+      if (canSyncServer && adminToken) {
+        const res = await fetch('/api/admin/attendance', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`
+          },
+          body: JSON.stringify({ session: payloadToWrite })
+        });
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => ({}));
+          throw new Error(errBody?.error || `Server sync returned HTTP ${res.status}`);
+        }
+      }
+
+      // 3B. Optional Firestore sync when Firebase Auth session is present
+      if (canSyncFirebase && db) {
+        await Promise.race([
+          setDoc(doc(db, 'attendanceSessions', targetDocId), payloadToWrite),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('Firestore write timeout (network slow)')), 10000)
+          )
+        ]);
+      }
 
       // 4. Mark synced locally and remove from active queue
       const latestSessions = LocalDataService.getAttendanceSessions();
@@ -627,7 +691,10 @@ class AttendanceSyncEngine {
     const includeFailed = options?.includeFailed ?? true;
     this.isOnlineState = checkNavigatorOnline();
 
-    if (!this.isOnlineState || !isFirebaseActive || !db || !auth?.currentUser) {
+    const canSyncServer = Boolean(getAdminApiToken());
+    const canSyncFirebase = Boolean(isFirebaseActive && db && auth?.currentUser);
+
+    if (!this.isOnlineState || (!canSyncServer && !canSyncFirebase)) {
       this.emit(false);
       return { synced: 0, failed: 0 };
     }
@@ -686,40 +753,68 @@ class AttendanceSyncEngine {
   }
 
   /**
-   * Hydrates synced attendance sessions from Firebase Firestore and merges safely with local
-   * records without overwriting any pending/failed offline sessions.
+   * Hydrates synced attendance sessions from the server API and Firebase Firestore,
+   * merging safely without overwriting pending/failed offline sessions.
    */
   public async hydrateFromFirestore(): Promise<AttendanceSession[]> {
     const localSessions = LocalDataService.getAttendanceSessions();
-    if (!checkNavigatorOnline() || !isFirebaseActive || !db) {
+    if (!checkNavigatorOnline()) {
       return localSessions;
     }
+
+    let remoteSessions: AttendanceSession[] = [];
+    let deletedIds: string[] = [];
 
     try {
-      const snap = await Promise.race([
-        getDocs(query(collection(db, 'attendanceSessions'), limit(200))),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('Firestore hydration timeout')), 7000)
-        )
-      ]);
-
-      const remoteSessions = snap.docs.map((d) => ({
-        ...(d.data() as AttendanceSession),
-        id: d.id
-      }));
-
-      const merged = mergeRemoteWithLocalSessions(
-        localSessions,
-        remoteSessions,
-        this.getQueue()
-      );
-      this.persistSessions(merged);
-      this.emit(false);
-      return merged;
-    } catch (err) {
-      console.warn('Firestore attendance hydration fallback to local store:', err);
-      return localSessions;
+      const res = await fetch('/api/attendance', { headers: { Accept: 'application/json' } });
+      if (res.ok) {
+        const data = (await res.json()) as { items?: AttendanceSession[]; deletedIds?: string[] };
+        if (Array.isArray(data.items)) {
+          remoteSessions = data.items;
+        }
+        if (Array.isArray(data.deletedIds)) {
+          deletedIds = data.deletedIds;
+        }
+      }
+    } catch {
+      // Offline / API fallback
     }
+
+    if (isFirebaseActive && db) {
+      try {
+        const snap = await Promise.race([
+          getDocs(query(collection(db, 'attendanceSessions'), limit(200))),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('Firestore hydration timeout')), 7000)
+          )
+        ]);
+
+        const fbSessions = snap.docs.map((d) => ({
+          ...(d.data() as AttendanceSession),
+          id: d.id
+        }));
+        const remoteMap = new Map<string, AttendanceSession>();
+        fbSessions.forEach((s) => remoteMap.set(s.id, s));
+        remoteSessions.forEach((s) => remoteMap.set(s.id, s));
+        remoteSessions = Array.from(remoteMap.values());
+      } catch (err) {
+        console.warn('Firestore attendance hydration fallback to server/local store:', err);
+      }
+    }
+
+    const queue = this.getQueue();
+    const deletedSet = new Set(deletedIds);
+    const pendingIds = new Set(queue.map((q) => q.sessionId));
+
+    const merged = mergeRemoteWithLocalSessions(
+      localSessions,
+      remoteSessions,
+      queue
+    ).filter((s) => !deletedSet.has(s.id) || pendingIds.has(s.id));
+
+    this.persistSessions(merged);
+    this.emit(false);
+    return merged;
   }
 }
 
