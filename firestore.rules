@@ -1,0 +1,213 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // Global Catch-all Deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Helper functions
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isBootstrappedAdmin() {
+      return isSignedIn() &&
+        request.auth.token.email == 'mirzasaifbaig131@gmail.com' &&
+        request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        isBootstrappedAdmin() || 
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidVtuResult(data) {
+      return data.keys().hasAll([
+        'usn', 'studentName', 'departmentCode', 'semester', 'examSession',
+        'scheme', 'subjects', 'sgpa', 'status'
+      ]) &&
+      data.usn is string && data.usn.size() >= 3 && data.usn.size() <= 15 &&
+      data.studentName is string && data.studentName.size() >= 2 && data.studentName.size() <= 150 &&
+      data.departmentCode is string && data.departmentCode.size() >= 2 && data.departmentCode.size() <= 20 &&
+      data.semester is number && data.semester >= 1 && data.semester <= 8 &&
+      data.examSession is string && data.examSession.size() >= 3 && data.examSession.size() <= 80 &&
+      data.scheme in ['2022', '2021', '2018'] &&
+      data.subjects is list && data.subjects.size() >= 1 && data.subjects.size() <= 20 &&
+      data.sgpa is number && data.sgpa >= 0 && data.sgpa <= 10 &&
+      data.status in ['draft', 'published'];
+    }
+
+    // Admin roster collection
+    match /admins/{adminId} {
+      allow read: if isAdmin();
+      allow write: if isBootstrappedAdmin();
+    }
+
+    // Notices collection
+    match /notices/{noticeId} {
+      allow get, list: if resource.data.status == 'published' || isAdmin();
+      allow create: if isAdmin() && isValidId(noticeId);
+      allow update: if isAdmin() && isValidId(noticeId);
+      allow delete: if isAdmin() && isValidId(noticeId);
+    }
+
+    // News collection
+    match /news/{newsId} {
+      allow get, list: if resource.data.status == 'published' || isAdmin();
+      allow create, update, delete: if isAdmin() && isValidId(newsId);
+    }
+
+    // Events collection
+    match /events/{eventId} {
+      allow get, list: if resource.data.status == 'published' || isAdmin();
+      allow create, update, delete: if isAdmin() && isValidId(eventId);
+    }
+
+    // Departments collection
+    match /departments/{deptId} {
+      allow read: if true;
+      allow write: if isAdmin() && isValidId(deptId);
+    }
+
+    // Site settings
+    match /siteSettings/{settingId} {
+      allow read: if true;
+      allow write: if isAdmin() && isValidId(settingId);
+    }
+
+    // Gallery collection
+    match /gallery/{galleryId} {
+      allow get, list: if resource.data.status == 'published' || isAdmin();
+      allow create, update, delete: if isAdmin() && isValidId(galleryId);
+    }
+
+    // Important Links collection
+    match /importantLinks/{linkId} {
+      allow read: if true;
+      allow write: if isAdmin() && isValidId(linkId);
+    }
+
+    // Contact Inquiries collection
+    match /inquiries/{inquiryId} {
+      allow create: if request.resource.data.name is string &&
+                       request.resource.data.email is string &&
+                       request.resource.data.message is string &&
+                       request.resource.data.message.size() <= 3000;
+      allow read, update, delete: if isAdmin() && isValidId(inquiryId);
+    }
+
+    // Students collection (strictly protected; no public listing of USNs or names)
+    match /students/{studentId} {
+      allow read: if isAdmin();
+      allow write: if isAdmin() && isValidId(studentId);
+    }
+
+    // Subjects collection (public curriculum lookup, admin write)
+    match /subjects/{subjectId} {
+      allow read: if true;
+      allow write: if isAdmin() && isValidId(subjectId);
+    }
+
+    function isValidAttendanceSession(data) {
+      return data.keys().hasAll([
+        'id', 'departmentCode', 'semester', 'section', 'subjectId',
+        'subjectCode', 'subjectName', 'date', 'slotOrHour', 'entries',
+        'totalStudents', 'presentCount', 'absentCount', 'recordedBy',
+        'createdAt', 'updatedAt'
+      ]) &&
+      data.id is string && data.id.size() >= 3 && data.id.size() <= 128 &&
+      data.departmentCode is string && data.departmentCode.size() >= 2 && data.departmentCode.size() <= 20 &&
+      data.semester is number && data.semester >= 1 && data.semester <= 8 &&
+      data.section is string && data.section.size() >= 1 && data.section.size() <= 10 &&
+      data.subjectId is string && data.subjectId.size() >= 1 && data.subjectId.size() <= 100 &&
+      data.subjectCode is string && data.subjectCode.size() >= 2 && data.subjectCode.size() <= 30 &&
+      data.subjectName is string && data.subjectName.size() >= 2 && data.subjectName.size() <= 200 &&
+      data.date is string && data.date.size() >= 8 && data.date.size() <= 20 &&
+      data.slotOrHour is string && data.slotOrHour.size() >= 2 && data.slotOrHour.size() <= 100 &&
+      data.entries is list && data.entries.size() <= 300 &&
+      data.totalStudents is number && data.totalStudents >= 0 && data.totalStudents <= 300 &&
+      data.presentCount is number && data.presentCount >= 0 && data.presentCount <= 300 &&
+      data.absentCount is number && data.absentCount >= 0 && data.absentCount <= 300 &&
+      data.recordedBy is string && data.recordedBy.size() >= 2 && data.recordedBy.size() <= 150 &&
+      data.createdAt is string && data.createdAt.size() <= 50 &&
+      data.updatedAt is string && data.updatedAt.size() <= 50 &&
+      (!('dedupeKey' in data) || (data.dedupeKey is string && data.dedupeKey.size() <= 200)) &&
+      (!('notes' in data) || (data.notes is string && data.notes.size() <= 1000)) &&
+      (!('correctionReason' in data) || (data.correctionReason is string && data.correctionReason.size() <= 500));
+    }
+
+    function isValidSmartAttendanceSession(data) {
+      return data.keys().hasAll([
+        'id', 'code', 'departmentCode', 'semester', 'section', 'subjectId',
+        'subjectCode', 'subjectName', 'classroomName', 'centerLatitude',
+        'centerLongitude', 'radiusMeters', 'maxAccuracyMeters', 'durationMinutes',
+        'startTime', 'expiresAt', 'isActive', 'teacherEmail',
+        'totalEligibleStudents', 'presentCount', 'entries', 'createdAt'
+      ]) &&
+      data.id is string && data.id.size() >= 3 && data.id.size() <= 128 &&
+      data.code is string && data.code.size() >= 4 && data.code.size() <= 12 &&
+      data.departmentCode is string && data.departmentCode.size() >= 2 && data.departmentCode.size() <= 20 &&
+      data.semester is number && data.semester >= 1 && data.semester <= 8 &&
+      data.section is string && data.section.size() >= 1 && data.section.size() <= 10 &&
+      data.subjectId is string && data.subjectId.size() >= 1 && data.subjectId.size() <= 100 &&
+      data.subjectCode is string && data.subjectCode.size() >= 2 && data.subjectCode.size() <= 30 &&
+      data.subjectName is string && data.subjectName.size() >= 2 && data.subjectName.size() <= 200 &&
+      data.classroomName is string && data.classroomName.size() >= 2 && data.classroomName.size() <= 200 &&
+      data.centerLatitude is number && data.centerLongitude is number &&
+      data.radiusMeters is number && data.radiusMeters >= 10 && data.radiusMeters <= 5000 &&
+      data.maxAccuracyMeters is number && data.maxAccuracyMeters >= 10 && data.maxAccuracyMeters <= 1000 &&
+      data.durationMinutes is number && data.durationMinutes >= 1 && data.durationMinutes <= 240 &&
+      data.startTime is string && data.startTime.size() <= 50 &&
+      data.expiresAt is string && data.expiresAt.size() <= 50 &&
+      data.isActive is bool &&
+      data.teacherEmail is string && data.teacherEmail.size() >= 3 && data.teacherEmail.size() <= 150 &&
+      data.totalEligibleStudents is number && data.totalEligibleStudents >= 0 && data.totalEligibleStudents <= 300 &&
+      data.presentCount is number && data.presentCount >= 0 && data.presentCount <= 300 &&
+      data.entries is list && data.entries.size() <= 300 &&
+      data.createdAt is string && data.createdAt.size() <= 50;
+    }
+
+    // Attendance sessions collection (public read-only for Today's Attendance board, validated admin-only write)
+    match /attendanceSessions/{sessionId} {
+      allow get: if isValidId(sessionId);
+      allow list: if true;
+      allow create, update: if isAdmin() && isValidId(sessionId) && isValidAttendanceSession(request.resource.data);
+      allow delete: if isAdmin() && isValidId(sessionId);
+    }
+
+    // Smart Attendance Sessions (public read-only for live hosted class view, strictly admin-only create/update/delete)
+    match /smartAttendanceSessions/{sessionId} {
+      allow get: if isValidId(sessionId);
+      allow list: if true;
+      allow create, update: if isAdmin() && isValidId(sessionId) && isValidSmartAttendanceSession(request.resource.data);
+      allow delete: if isAdmin() && isValidId(sessionId);
+    }
+
+    // Digital Library books and documents (public catalog read, admin write, safe download counter update)
+    match /libraryBooks/{bookId} {
+      allow read: if true;
+      allow create, delete: if isAdmin() && isValidId(bookId);
+      allow update: if isValidId(bookId) && (
+        isAdmin() || 
+        // Allow public to increment downloadCount without editing sensitive metadata
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['downloadCount', 'updatedAt']))
+      );
+    }
+
+    // College-verified VTU semester results (published records readable by students via USN lookup, admin-only write)
+    match /vtuResults/{resultId} {
+      allow get, list: if resource.data.status == 'published' || isAdmin();
+      allow create, update: if isAdmin() && isValidId(resultId) && isValidVtuResult(request.resource.data);
+      allow delete: if isAdmin() && isValidId(resultId);
+    }
+  }
+}
+

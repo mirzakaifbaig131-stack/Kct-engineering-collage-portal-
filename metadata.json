@@ -1,0 +1,6 @@
+{
+  "name": "K.C.T. Engineering College, Kalaburagi",
+  "description": "Official institutional portal of K.C.T. Engineering College, Kalaburagi, Karnataka. Explore academic programs, departments, circulars, admissions, campus facilities, and manage official notices.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

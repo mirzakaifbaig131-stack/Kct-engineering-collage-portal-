@@ -1,0 +1,324 @@
+{
+  "entities": {
+    "Notice": {
+      "title": "Notice",
+      "description": "Official college notices, circulars and announcements",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 3, "maxLength": 250 },
+        "description": { "type": "string", "minLength": 5, "maxLength": 5000 },
+        "category": { "type": "string", "enum": ["Academic", "Examination", "Administrative", "Tender", "Student Welfare", "General"] },
+        "status": { "type": "string", "enum": ["draft", "published"] },
+        "publishDate": { "type": "string", "maxLength": 50 },
+        "expiryDate": { "type": "string", "maxLength": 50 },
+        "documentUrl": { "type": "string", "maxLength": 500 },
+        "attachmentName": { "type": "string", "maxLength": 200 },
+        "isPinned": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 50 },
+        "updatedAt": { "type": "string", "maxLength": 50 },
+        "createdBy": { "type": "string", "maxLength": 100 }
+      },
+      "required": ["title", "description", "category", "status", "publishDate", "createdAt"]
+    },
+    "NewsArticle": {
+      "title": "NewsArticle",
+      "description": "Campus news items and reports",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 3, "maxLength": 250 },
+        "description": { "type": "string", "minLength": 5, "maxLength": 5000 },
+        "category": { "type": "string", "maxLength": 50 },
+        "status": { "type": "string", "enum": ["draft", "published"] },
+        "publishDate": { "type": "string", "maxLength": 50 },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "maxLength": 50 },
+        "updatedAt": { "type": "string", "maxLength": 50 },
+        "createdBy": { "type": "string", "maxLength": 100 }
+      },
+      "required": ["title", "description", "status", "publishDate", "createdAt"]
+    },
+    "EventItem": {
+      "title": "EventItem",
+      "description": "Upcoming or past college events and seminars",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 3, "maxLength": 250 },
+        "description": { "type": "string", "minLength": 5, "maxLength": 5000 },
+        "eventDate": { "type": "string", "maxLength": 50 },
+        "venue": { "type": "string", "maxLength": 200 },
+        "status": { "type": "string", "enum": ["draft", "published"] },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "maxLength": 50 },
+        "updatedAt": { "type": "string", "maxLength": 50 },
+        "createdBy": { "type": "string", "maxLength": 100 }
+      },
+      "required": ["title", "description", "eventDate", "venue", "status", "createdAt"]
+    },
+    "DepartmentInfo": {
+      "title": "DepartmentInfo",
+      "description": "Institutional information for academic departments",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "maxLength": 20 },
+        "name": { "type": "string", "maxLength": 150 },
+        "slug": { "type": "string", "maxLength": 50 },
+        "shortDescription": { "type": "string", "maxLength": 500 },
+        "overview": { "type": "string", "maxLength": 4000 },
+        "vision": { "type": "string", "maxLength": 1000 },
+        "mission": { "type": "string", "maxLength": 1500 },
+        "headOfDepartment": { "type": "string", "maxLength": 150 },
+        "intakeStatus": { "type": "string", "maxLength": 250 },
+        "laboratories": { "type": "string", "maxLength": 2000 },
+        "updatedAt": { "type": "string", "maxLength": 50 }
+      },
+      "required": ["code", "name", "slug"]
+    },
+    "SiteSetting": {
+      "title": "SiteSetting",
+      "description": "Global institutional contact details and site configuration",
+      "type": "object",
+      "properties": {
+        "collegeName": { "type": "string", "maxLength": 200 },
+        "address": { "type": "string", "maxLength": 500 },
+        "email": { "type": "string", "maxLength": 100 },
+        "phone": { "type": "string", "maxLength": 50 },
+        "officeHours": { "type": "string", "maxLength": 100 },
+        "principalMessage": { "type": "string", "maxLength": 3000 },
+        "tickerAnnouncement": { "type": "string", "maxLength": 500 },
+        "affiliationNote": { "type": "string", "maxLength": 500 },
+        "updatedAt": { "type": "string", "maxLength": 50 }
+      },
+      "required": ["collegeName", "address", "email", "phone"]
+    },
+    "GalleryItem": {
+      "title": "GalleryItem",
+      "description": "Curated campus and laboratory imagery",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "maxLength": 200 },
+        "category": { "type": "string", "maxLength": 50 },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "altText": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["draft", "published"] },
+        "createdAt": { "type": "string", "maxLength": 50 }
+      },
+      "required": ["title", "category", "imageUrl", "altText", "status"]
+    },
+    "ImportantLink": {
+      "title": "ImportantLink",
+      "description": "Institutional links to university and statutory bodies",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "maxLength": 150 },
+        "url": { "type": "string", "maxLength": 500 },
+        "category": { "type": "string", "maxLength": 50 },
+        "order": { "type": "number" }
+      },
+      "required": ["title", "url", "category"]
+    },
+    "ContactInquiry": {
+      "title": "ContactInquiry",
+      "description": "Visitor contact messages submitted via public form",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "email": { "type": "string", "minLength": 5, "maxLength": 100 },
+        "phone": { "type": "string", "maxLength": 20 },
+        "subject": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "message": { "type": "string", "minLength": 5, "maxLength": 2000 },
+        "createdAt": { "type": "string", "maxLength": 50 },
+        "status": { "type": "string", "enum": ["new", "read", "archived"] }
+      },
+      "required": ["name", "email", "subject", "message", "createdAt"]
+    },
+    "AdminProfile": {
+      "title": "AdminProfile",
+      "description": "Authorized administrators record",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "maxLength": 150 },
+        "role": { "type": "string", "enum": ["superadmin", "admin"] },
+        "displayName": { "type": "string", "maxLength": 150 },
+        "addedAt": { "type": "string", "maxLength": 50 }
+      },
+      "required": ["email", "role"]
+    },
+    "LibraryBook": {
+      "title": "LibraryBook",
+      "description": "Digital library textbooks, reference materials and syllabus PDF documents",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 2, "maxLength": 300 },
+        "author": { "type": "string", "minLength": 2, "maxLength": 200 },
+        "departmentCode": { "type": "string", "maxLength": 20 },
+        "semester": { "type": "number" },
+        "subjectCode": { "type": "string", "maxLength": 50 },
+        "subjectName": { "type": "string", "maxLength": 200 },
+        "category": { "type": "string", "enum": ["Textbook", "Reference Book", "Lecture Notes", "Lab Manual", "Question Bank", "Syllabus Copy"] },
+        "description": { "type": "string", "maxLength": 4000 },
+        "pdfUrl": { "type": "string" },
+        "pdfFileName": { "type": "string", "maxLength": 255 },
+        "fileSizeBytes": { "type": "number" },
+        "coverImageUrl": { "type": "string", "maxLength": 1000 },
+        "publicationYear": { "type": "number" },
+        "publisher": { "type": "string", "maxLength": 200 },
+        "edition": { "type": "string", "maxLength": 100 },
+        "downloadCount": { "type": "number" },
+        "uploadedBy": { "type": "string", "maxLength": 100 },
+        "isFeatured": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 50 },
+        "updatedAt": { "type": "string", "maxLength": 50 }
+      },
+      "required": ["title", "author", "departmentCode", "category", "pdfUrl"]
+    },
+    "VtuResultRecord": {
+      "title": "VtuResultRecord",
+      "description": "College Examination Cell verified VTU semester result marks card record",
+      "type": "object",
+      "properties": {
+        "usn": { "type": "string", "minLength": 3, "maxLength": 15 },
+        "studentName": { "type": "string", "minLength": 2, "maxLength": 150 },
+        "departmentCode": { "type": "string", "maxLength": 20 },
+        "semester": { "type": "number" },
+        "examSession": { "type": "string", "maxLength": 80 },
+        "scheme": { "type": "string", "enum": ["2022", "2021", "2018"] },
+        "subjects": { "type": "array" },
+        "totalCredits": { "type": "number" },
+        "earnedCredits": { "type": "number" },
+        "sgpa": { "type": "number" },
+        "percentage": { "type": "number" },
+        "resultClass": { "type": "string", "maxLength": 100 },
+        "status": { "type": "string", "enum": ["draft", "published"] },
+        "sourceNote": { "type": "string", "maxLength": 300 },
+        "publishedBy": { "type": "string", "maxLength": 150 },
+        "publishedAt": { "type": "string", "maxLength": 50 },
+        "updatedAt": { "type": "string", "maxLength": 50 }
+      },
+      "required": ["usn", "studentName", "departmentCode", "semester", "examSession", "scheme", "subjects", "sgpa", "status"]
+    },
+    "AttendanceSession": {
+      "title": "AttendanceSession",
+      "description": "Official lecture attendance register recorded via Offline Manual Roll Call or finalized Online GPS Session",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "dedupeKey": { "type": "string", "maxLength": 200 },
+        "departmentCode": { "type": "string", "minLength": 2, "maxLength": 20 },
+        "semester": { "type": "number" },
+        "section": { "type": "string", "minLength": 1, "maxLength": 10 },
+        "subjectId": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "subjectCode": { "type": "string", "minLength": 2, "maxLength": 30 },
+        "subjectName": { "type": "string", "minLength": 2, "maxLength": 200 },
+        "date": { "type": "string", "minLength": 8, "maxLength": 20 },
+        "slotOrHour": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "entries": { "type": "array" },
+        "totalStudents": { "type": "number" },
+        "presentCount": { "type": "number" },
+        "absentCount": { "type": "number" },
+        "lateCount": { "type": "number" },
+        "excusedCount": { "type": "number" },
+        "recordedBy": { "type": "string", "maxLength": 150 },
+        "lastModifiedBy": { "type": "string", "maxLength": 150 },
+        "lastModifiedAt": { "type": "string", "maxLength": 50 },
+        "correctionReason": { "type": "string", "maxLength": 500 },
+        "method": { "type": "string", "enum": ["manual", "automatic_gps", "hybrid"] },
+        "smartSessionId": { "type": "string", "maxLength": 128 },
+        "classroomName": { "type": "string", "maxLength": 200 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "syncStatus": { "type": "string", "enum": ["pending", "syncing", "synced", "failed"] },
+        "lastSyncedAt": { "type": "string", "maxLength": 50 },
+        "offlineSaved": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 50 },
+        "updatedAt": { "type": "string", "maxLength": 50 }
+      },
+      "required": ["id", "departmentCode", "semester", "section", "subjectId", "subjectCode", "subjectName", "date", "slotOrHour", "entries", "totalStudents", "presentCount", "absentCount", "recordedBy", "createdAt", "updatedAt"]
+    },
+    "SmartAttendanceSession": {
+      "title": "SmartAttendanceSession",
+      "description": "Live Online GPS + Temporary Code classroom attendance session",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "code": { "type": "string", "minLength": 4, "maxLength": 12 },
+        "departmentCode": { "type": "string", "minLength": 2, "maxLength": 20 },
+        "semester": { "type": "number" },
+        "section": { "type": "string", "minLength": 1, "maxLength": 10 },
+        "subjectId": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "subjectCode": { "type": "string", "minLength": 2, "maxLength": 30 },
+        "subjectName": { "type": "string", "minLength": 2, "maxLength": 200 },
+        "classroomName": { "type": "string", "minLength": 2, "maxLength": 200 },
+        "centerLatitude": { "type": "number" },
+        "centerLongitude": { "type": "number" },
+        "radiusMeters": { "type": "number" },
+        "maxAccuracyMeters": { "type": "number" },
+        "durationMinutes": { "type": "number" },
+        "startTime": { "type": "string", "maxLength": 50 },
+        "expiresAt": { "type": "string", "maxLength": 50 },
+        "isActive": { "type": "boolean" },
+        "teacherEmail": { "type": "string", "maxLength": 150 },
+        "teacherName": { "type": "string", "maxLength": 150 },
+        "totalEligibleStudents": { "type": "number" },
+        "presentCount": { "type": "number" },
+        "entries": { "type": "array" },
+        "createdAt": { "type": "string", "maxLength": 50 },
+        "updatedAt": { "type": "string", "maxLength": 50 },
+        "endedAt": { "type": "string", "maxLength": 50 }
+      },
+      "required": ["id", "code", "departmentCode", "semester", "section", "subjectId", "subjectCode", "subjectName", "classroomName", "centerLatitude", "centerLongitude", "radiusMeters", "maxAccuracyMeters", "durationMinutes", "startTime", "expiresAt", "isActive", "teacherEmail", "totalEligibleStudents", "presentCount", "entries", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/notices/{noticeId}": {
+      "schema": { "$ref": "Notice" },
+      "description": "College notices and circulars"
+    },
+    "/news/{newsId}": {
+      "schema": { "$ref": "NewsArticle" },
+      "description": "News announcements and reports"
+    },
+    "/events/{eventId}": {
+      "schema": { "$ref": "EventItem" },
+      "description": "Campus events schedule"
+    },
+    "/departments/{deptId}": {
+      "schema": { "$ref": "DepartmentInfo" },
+      "description": "Information on academic departments"
+    },
+    "/siteSettings/{settingId}": {
+      "schema": { "$ref": "SiteSetting" },
+      "description": "Site global institutional settings"
+    },
+    "/gallery/{galleryId}": {
+      "schema": { "$ref": "GalleryItem" },
+      "description": "Campus gallery images"
+    },
+    "/importantLinks/{linkId}": {
+      "schema": { "$ref": "ImportantLink" },
+      "description": "External links to official educational resources"
+    },
+    "/inquiries/{inquiryId}": {
+      "schema": { "$ref": "ContactInquiry" },
+      "description": "Public inquiries received via contact form"
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "AdminProfile" },
+      "description": "Pre-authorized administrator roster"
+    },
+    "/libraryBooks/{bookId}": {
+      "schema": { "$ref": "LibraryBook" },
+      "description": "Digital library books, reference manuals and PDFs"
+    },
+    "/vtuResults/{resultId}": {
+      "schema": { "$ref": "VtuResultRecord" },
+      "description": "College-verified VTU semester result marks cards published by Examination Cell"
+    },
+    "/attendanceSessions/{sessionId}": {
+      "schema": { "$ref": "AttendanceSession" },
+      "description": "Admin-recorded lecture attendance registers hosted online for read-only public viewing"
+    },
+    "/smartAttendanceSessions/{sessionId}": {
+      "schema": { "$ref": "SmartAttendanceSession" },
+      "description": "Admin-hosted live class attendance sessions (strictly admin-write, public read-only)"
+    }
+  }
+}
